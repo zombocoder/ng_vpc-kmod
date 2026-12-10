@@ -1,0 +1,901 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 zombocoder <zombocoder@gmail.com>
+.\"
+.Dd December 9, 2026
+.Dt NG_VPC 4
+.Os
+.Sh NAME
+.Nm ng_vpc
+.Nd netgraph port guard, ARP responder and VXLAN overlay node type
+.Sh SYNOPSIS
+.In sys/types.h
+.In sys/socket.h
+.In netgraph/ng_message.h
+.In netgraph/ng_vpc/ng_vpc.h
+.Sh DESCRIPTION
+The
+.Nm
+node type provides, for every VPC on one host, the pieces of an
+L3-only virtual network that the stock network stack does not:
+.Bl -bullet
+.It
+A
+.Em port guard
+for each workload endpoint: every frame from the guest is checked
+against the endpoint's bound MAC and IPv4 addresses, ARP is answered
+locally with the VPC gateway's MAC, and only IPv4 addressed to the
+gateway is passed on, toward a policy node.
+.It
+An
+.Em ARP responder
+for the VPC router, which runs in its own VNET behind one
+.Xr ng_eiface 4
+per endpoint and one for the overlay: no ARP ever crosses the node.
+.It
+A VXLAN
+.Em overlay
+over one
+.Xr ng_ksocket 4
+UDP socket.
+Frames the VPC router sends toward a remote endpoint are encapsulated
+by mapping
+.Pq VPC and inner destination to VTEP ,
+and received datagrams are admitted only by an installed binding of
+outer source address, VNI and inner source address.
+.It
+Configuration in immutable
+.Em generations ,
+staged in a transaction and published atomically.
+.It
+A counter for every drop reason, per node, per port and per VPC.
+.El
+.Pp
+There is one node per host, in the host's VNET.
+The constructor refuses any other VNET with
+.Er EPERM .
+The node is persistent: it survives the disconnection of its last hook
+and goes away only on a
+.Dv NGM_SHUTDOWN
+message.
+.Pp
+The node never forwards between two endpoints by itself, never
+dereferences an
+.Xr ng_eiface 4
+interface, and fails closed: a frame for an unknown port or VPC, with a
+missing peer hook, malformed, or for which an allocation fails is
+dropped and counted, never forwarded.
+.Sh HOOKS
+Hook names carry the identifier of the object they serve, in decimal,
+from 1 to 4294967294, without a sign, spaces or leading zeros:
+.Ql port-17 ,
+never
+.Ql port-017
+or
+.Ql port-0 .
+Any other name is refused with
+.Er EINVAL .
+A hook may be connected before its object exists; until a commit adds
+the object, the hook's traffic is dropped and counted.
+.Bl -tag -width "ovl-vpc"
+.It Va port- Ns Ar ep
+The guest side of endpoint
+.Ar ep ,
+normally the
+.Va lower
+hook of the
+.Xr ng_ether 4
+node of the guest's
+.Xr tap 4 .
+.It Va pol- Ns Ar ep
+Toward the policy node's workload side for the endpoint, normally the
+.Va ep- Ns Ar ep
+hook of an
+.Sy ng_policy
+node.
+.It Va fab- Ns Ar ep
+From the policy node's fabric side, normally the
+.Va fab- Ns Ar ep
+hook of an
+.Sy ng_policy
+node.
+.It Va eif- Ns Ar ep
+The
+.Va ether
+hook of the endpoint's
+.Xr ng_eiface 4 ;
+its interface lives in the VPC router's VNET.
+.It Va ovl- Ns Ar vpc
+The
+.Va ether
+hook of the VPC's overlay
+.Xr ng_eiface 4 ,
+also in the VPC router's VNET.
+.It Va ksock
+One per node: an
+.Xr ng_ksocket 4
+of type
+.Li inet/dgram/udp ,
+bound to the host's mesh address and port 4789.
+.El
+.Sh PACKET PROCESSING
+A frame is judged against the active generation alone, loaded once for
+the whole frame.
+Directions are seen from the node: a hook's
+.Dq rx
+is what arrives on it, its
+.Dq tx
+what the node sends out of it.
+.Ss Guest to VPC: port- Ns Ar ep
+The binding check comes first, in this order.
+An Ethernet source other than the bound MAC is
+.Va spoof_src_mac .
+ARP that is not well formed
+.Pq Ethernet and IPv4, address lengths 6 and 4
+is
+.Va arp_dropped ;
+a sender hardware address other than the bound MAC is
+.Va spoof_arp_sha ;
+a sender protocol address other than the bound IPv4 address or 0.0.0.0
+is
+.Va spoof_arp_spa .
+IPv4 whose header cannot be read
+.Pq version not 4, header length under 20, total length under the header or beyond the frame
+is
+.Va ipv4_malformed ;
+the reserved DHCP shape
+.Pq UDP from 0.0.0.0 port 68 to 255.255.255.255 port 67, first fragment
+is dropped as
+.Va dhcp_reserved ;
+any other source address than the bound one is
+.Va spoof_ip_src .
+Any other ethertype
+.Pq IPv6, VLAN-tagged frames, anything shorter than an Ethernet header
+is
+.Va ethertype .
+.Pp
+An ARP request, broadcast or unicast to the gateway MAC, is answered
+back out
+.Va port- Ns Ar ep
+with a 60-byte reply from the gateway MAC
+.Pq Va arp_answered ,
+unless its target is the guest's own address or the sender's own
+address
+.Pq gratuitous ARP, RFC 5227 probes ,
+which is never answered
+.Pq Va arp_self_unanswered .
+Answers are limited per port by a token bucket, by default 50 requests
+per second with a burst of 100, set by
+.Cm txsetlimits ;
+a request over the limit is
+.Va arp_ratelimited .
+ARP replies, other operations and requests to any other MAC are
+.Va arp_dropped .
+ARP never leaves toward policy.
+.Pp
+IPv4 that passes the binding check and is addressed to the gateway MAC
+leaves unchanged by
+.Va pol- Ns Ar ep ;
+IPv4 to any other MAC is
+.Va ipv4_not_to_gw_mac .
+With no
+.Va pol- Ns Ar ep
+peer it is dropped as
+.Va no_policy_peer :
+such a port still answers ARP, but never forwards.
+.Ss Policy to guest and to VPC: pol- Ns Ar ep , fab- Ns Ar ep
+A frame from
+.Va pol- Ns Ar ep
+leaves by
+.Va port- Ns Ar ep
+with its destination MAC set to the bound guest MAC and its source MAC
+to the gateway MAC.
+A frame from
+.Va fab- Ns Ar ep
+leaves by
+.Va eif- Ns Ar ep
+with its destination MAC set to the endpoint eiface's MAC.
+A frame shorter than an Ethernet header is
+.Va ethertype ;
+with no hook to leave by it is
+.Va no_peer .
+.Ss The VPC router: eif- Ns Ar ep
+IPv4 from the eiface's own MAC leaves unchanged by
+.Va fab- Ns Ar ep ;
+from any other MAC it is
+.Va eif_bad_src .
+An ARP request for the port's bound address, a probe from 0.0.0.0 for
+it included, is answered back out
+.Va eif- Ns Ar ep
+on the guest's behalf, with the bound guest MAC
+.Pq Va vpc_arp_answered .
+The router's own gratuitous ARP and probes
+.Pq target equal to sender, or sender 0.0.0.0 for any other target
+are
+.Va vpc_arp_self_unanswered ;
+a request for any other address is
+.Va vpc_arp_unanswered ;
+other ARP is
+.Va vpc_arp_dropped ;
+any other ethertype is
+.Va vpc_ethertype .
+.Ss VPC to overlay: ovl- Ns Ar vpc
+An ARP request is answered back out
+.Va ovl- Ns Ar vpc
+with the gateway MAC, whatever its target
+.Pq Va vpc_arp_answered ,
+except the router's own gratuitous ARP and probes
+.Pq Va vpc_arp_self_unanswered .
+Other ARP is
+.Va vpc_arp_dropped ,
+other ethertypes are
+.Va vpc_ethertype .
+.Pp
+IPv4 whose header cannot be read is
+.Va inner_malformed .
+The destination is looked up in the VPC's mappings; none is
+.Va map_miss .
+A datagram or frame larger than the VPC's inner MTU, by default 1390,
+is
+.Va oversize :
+the node never fragments.
+The frame is then prefixed with a VXLAN header carrying the VPC's VNI,
+tagged with the VTEP's address and port 4789, and sent by
+.Va ksock ;
+with no
+.Va ksock
+hook it is
+.Va no_ksock .
+Every datagram leaves from the ksocket's bound port.
+.Ss Overlay to VPC: ksock
+The checks run in this order, each with its node counter.
+A zero-length frame, the ksocket's end-of-file marker, is
+.Va zero_len_eof .
+No
+.Xr ng_ksocket 4
+sockaddr tag is
+.Va no_tag ;
+a tag of the wrong length, address length or family, or naming another
+node than the ksocket on
+.Va ksock ,
+is
+.Va bad_tag .
+An outer source address that is not an installed peer, or is the
+host's own address or in 127.0.0.0/8, is
+.Va peer_unknown ;
+the outer source port plays no part.
+Fewer than 8 bytes, or the VXLAN I flag clear, is
+.Va not_vxlan ;
+a VNI of no VPC is
+.Va unknown_vni .
+The inner frame must be Ethernet and IPv4, else the VPC counts
+.Va inner_ethertype ,
+with a sane header, else
+.Va inner_malformed .
+Last, the outer source, VNI and inner source must be an installed
+binding, else
+.Va binding_miss .
+An admitted frame leaves only by
+.Va ovl- Ns Ar vpc
+of that VNI, with its destination MAC set to the overlay eiface's MAC
+and its source MAC to the gateway MAC; with no such hook it is the
+VPC's
+.Va no_peer .
+Nothing received ever leaves by
+.Va ksock
+again.
+.Sh GENERATIONS AND TRANSACTIONS
+All configuration lives in one immutable generation: ports, VPCs, the
+host's own mesh address, the peer set, mappings, bindings and limits.
+A transaction stages the next generation beside the active one.
+.Cm txcommit
+publishes it with one atomic pointer store, and the generation it
+replaces is freed once no packet can still hold it.
+A packet sees one whole generation, never a mix, and no control message
+holds it up: every message is
+.Dv NGM_READONLY ,
+so Netgraph runs it beside packets, and control messages are
+serialised among themselves only.
+.Pp
+One transaction may be open per node.
+A second
+.Cm txbegin
+fails with
+.Er EBUSY
+unless it carries
+.Dv NG_VPC_TXF_FORCE ,
+which aborts the open one: the recovery for a control process that died
+with a transaction open.
+.Cm txcommit
+applies only if its
+.Va base_generation
+is the active generation, else
+.Er ESTALE ,
+unless forced.
+A failed commit leaves the transaction open and unchanged.
+A batch message applies whole or not at all.
+A port or mapping needs its VPC, and a binding its VNI, in the staged
+generation; a VPC that ports, mappings or bindings still name cannot be
+deleted or moved off its VNI
+.Pq Er EBUSY .
+.Pp
+Counters belong to their port or VPC, not to a generation: a commit
+that replaces or re-sets an object keeps its counters, and a port or
+VPC deleted and made again starts from zero.
+.Sh CONTROL MESSAGES
+All messages use the cookie
+.Dv NGM_VPC_COOKIE ;
+the ABI version is
+.Dv NG_VPC_ABI_VERSION .
+Every message has an ASCII form for
+.Xr ngctl 8 ,
+which omits zero fields from the replies it prints.
+IPv4 addresses are written as dotted quads and MAC addresses as six
+colon-separated hexadecimal bytes; every
+.Va reserved
+field must be zero.
+.Bl -tag -width indent
+.It Dv NGM_VPC_GETVERSION Pq Cm getversion
+Returns
+.Vt struct ng_vpc_version :
+the ABI version, the cookie and a build identifier.
+.It Dv NGM_VPC_TX_BEGIN Pq Cm txbegin
+.Dl { generation=0 flags=0x1 }
+Opens a transaction and returns its
+.Va tx_id ,
+the generation a commit will make, and the active generation.
+.Va generation
+0 means the active one plus one; flag 0x1 is
+.Dv NG_VPC_TXF_FORCE .
+.It Dv NGM_VPC_TX_SETPORT Pq Cm txsetport
+.Bd -literal -compact
+{ tx_id=1 port={ ep_id=17 vpc_id=7 mac=02:00:00:00:00:11
+  eif_mac=02:ee:00:00:00:11 ipv4=10.20.1.11 flags=0 } }
+.Ed
+Adds or replaces a port.
+Flag
+.Dv NG_VPC_PORTF_DHCP
+is reserved: the DHCP shape is dropped whatever its value.
+.It Dv NGM_VPC_TX_DELPORT Pq Cm txdelport
+.Dl { tx_id=1 id=17 }
+.It Dv NGM_VPC_TX_SETVPC Pq Cm txsetvpc
+.Bd -literal -compact
+{ tx_id=1 vpc={ vpc_id=7 vni=7 gw_mac=02:00:0a:14:01:01
+  ovl_mac=02:00:00:fd:00:07 inner_mtu=1390 } }
+.Ed
+Adds or replaces a VPC.
+A VNI is 1 to 16777215 and belongs to one VPC, else
+.Er EEXIST ;
+.Va inner_mtu
+0 means 1390.
+.It Dv NGM_VPC_TX_DELVPC Pq Cm txdelvpc
+.Dl { tx_id=1 id=7 }
+.It Dv NGM_VPC_TX_SETPEERS Pq Cm txsetpeers
+.Dl { tx_id=1 npeers=1 peers=[ { addr=10.98.0.2 } ] }
+Replaces the whole peer set.
+The host's own address and 127.0.0.0/8 are refused with
+.Er EINVAL .
+.It Dv NGM_VPC_TX_SETLOCAL Pq Cm txsetlocal
+.Dl { tx_id=1 local=10.98.0.1 }
+Sets the host's own mesh address.
+.It Dv NGM_VPC_TX_ADDMAP Pq Cm txaddmap , Dv NGM_VPC_TX_DELMAP Pq Cm txdelmap
+.Dl { tx_id=1 nmaps=1 maps=[ { vpc_id=7 dst=10.20.2.5 vtep=10.98.0.2 } ] }
+A batch of mappings.
+A deletion matches on
+.Va vpc_id
+and
+.Va dst ,
+with
+.Va vtep
+zero.
+.It Dv NGM_VPC_TX_ADDBIND Pq Cm txaddbind , Dv NGM_VPC_TX_DELBIND Pq Cm txdelbind
+.Dl { tx_id=1 nbinds=1 binds=[ { outer_src=10.98.0.2 vni=7 inner_src=10.20.2.5 } ] }
+A batch of receive bindings.
+.It Dv NGM_VPC_TX_SETLIMITS Pq Cm txsetlimits
+.Dl { tx_id=1 limits={ arp_rate=50 arp_burst=100 max_maps=100000 } }
+The ARP token bucket per port, where 0 means the default, and a cap per
+table:
+.Va max_ports , max_vpcs , max_peers , max_maps
+and
+.Va max_binds ,
+where 0 means bounded by memory only.
+Over a cap:
+.Er ENOSPC .
+.It Dv NGM_VPC_TX_COMMIT Pq Cm txcommit
+.Dl { tx_id=1 base_generation=0 flags=0 }
+Returns the generation it made active and that generation's object
+counts.
+.It Dv NGM_VPC_TX_ABORT Pq Cm txabort
+.Dl { tx_id=1 }
+.It Dv NGM_VPC_GET_STATS Pq Cm getstats
+Returns
+.Vt struct ng_vpc_stats :
+the active generation, 0 before the first commit, its object counts,
+.Va tx_open
+and the node counters.
+.It Dv NGM_VPC_GET_PORT_STATS Pq Cm getportstats , Dv NGM_VPC_GET_VPC_STATS Pq Cm getvpcstats
+.Dl { start_index=0 max_entries=0 }
+A page of
+.Vt struct ng_vpc_port_stats
+or
+.Vt struct ng_vpc_vpc_stats ,
+one per port or VPC of the active generation, in table order.
+The page argument is required;
+.Ql { }
+asks for the first page.
+.It Dv NGM_VPC_GET_CONFIG Pq Cm getconfig
+.Dl { kind=4 start_index=0 max_entries=0 }
+A page of the active generation's ports
+.Pq Va kind No 1 ,
+VPCs
+.Pq 2 ,
+peers
+.Pq 3 ,
+mappings
+.Pq 4
+or bindings
+.Pq 5 .
+.Va kind
+0 returns only the header: the generation, the host's address and the
+limits.
+.It Dv NGM_VPC_RESET_STATS Pq Cm resetstats
+.Dl { what=0x2 id=17 }
+Resets the node counters, with
+.Va what
+.Dv NG_VPC_RESET_NODE
+.Pq 0x1
+and
+.Va id
+0, or one port, with
+.Dv NG_VPC_RESET_PORTS
+.Pq 0x2 ,
+or one VPC, with
+.Dv NG_VPC_RESET_VPCS
+.Pq 0x4 ,
+named by
+.Va id
+in the active generation, else
+.Er ENOENT .
+Any other combination is
+.Er EINVAL ,
+including
+.Va id
+0 with ports or VPCs: whole tables are reset by pages.
+.It Dv NGM_VPC_RESET_STATS_PAGE Pq Cm resetstatspage
+.Dl { what=0x2 start_index=0 max_entries=0 }
+Resets one page of the active generation's ports
+.Pq Va what No 0x2
+or VPCs
+.Pq Va what No 0x4 ,
+the same window
+.Cm getportstats
+or
+.Cm getvpcstats
+would return for the same
+.Va start_index
+and
+.Va max_entries ,
+and replies with that page's
+.Va generation , total , returned
+and
+.Va next_index .
+Any other
+.Va what
+is
+.Er EINVAL .
+To reset a whole table, send pages from 0 by
+.Va next_index
+until it equals
+.Va total ;
+if
+.Va generation
+changes between pages, a commit landed and indexes may have shifted:
+start again from 0.
+Resetting an object twice is harmless.
+.El
+.Ss Response paging
+Replies that can grow are paged so that none exceeds
+.Va net.graph.recvspace
+minus 34 bytes, the size of the control socket's address.
+A request names
+.Va start_index
+and
+.Va max_entries ,
+where 0 means as many as fit.
+The reply says how many entries exist
+.Pq Va total ,
+how many follow
+.Pq Va returned
+and where the next page starts
+.Pq Va next_index ,
+which equals
+.Va total
+when done.
+At the default
+.Va net.graph.recvspace
+of 20480 bytes a page holds
+(20480 \- 34 \- 56 \- 24) / entry size entries:
+77 ports (264 bytes each) or 181 VPCs (112 bytes each) in this version.
+Each page is read in one message; a walk over several pages may see a
+commit between them, which the reply's
+.Va generation
+shows.
+.Sh STATISTICS
+Every counter is a 64-bit
+.Xr counter 9 :
+packets add to their own CPU's copy and never contend, and a read sums
+the copies without stopping a packet.
+A counter moves only after the fact it counts: a reply or a forwarded
+frame is counted once Netgraph has taken it.
+.Cm resetstats
+and
+.Cm resetstatspage
+record what each counter reads as its new zero; they interrupt no CPU
+and lose no increment, but a reset is not atomic across counters.
+No control message does work that grows with the table: a page holds
+the control lock as long as a stats page does.
+.Ss Node counters Pq Cm getstats
+.Bl -tag -width "ksock_rx_packets"
+.It Va ksock_rx_packets , ksock_rx_bytes
+Every frame in on
+.Va ksock ,
+before any check, and its length, the UDP payload.
+.It Va ksock_tx_packets , ksock_tx_bytes
+Every datagram the node handed to
+.Va ksock ,
+VXLAN header included.
+This does not mean the socket sent it; see
+.Sx BUGS .
+.It Va zero_len_eof
+A zero-length frame on
+.Va ksock ,
+the end-of-file marker of
+.Xr ng_ksocket 4 .
+Not an attack.
+.It Va no_tag
+A frame on
+.Va ksock
+without a sockaddr tag, including a datagram
+.Xr ng_ksocket 4
+failed to allocate a tag for.
+.It Va bad_tag
+A sockaddr tag of the wrong length, address length or family, or one
+naming another node than the ksocket on
+.Va ksock .
+.It Va peer_unknown
+A received datagram whose outer source is not an installed peer, or is
+the host's own address or in 127.0.0.0/8.
+.It Va not_vxlan
+A received datagram shorter than a VXLAN header, or with the I flag
+clear.
+.It Va unknown_vni
+A received datagram whose VNI belongs to no VPC.
+.It Va binding_miss
+A received, well-formed datagram whose outer source, VNI and inner
+source are not an installed binding.
+.It Va no_port_config
+A frame on
+.Va port- , pol- , fab-
+or
+.Va eif-
+whose endpoint is not a port of the active generation.
+.It Va unknown_vpc
+A frame on
+.Va ovl-
+whose VPC is not in the active generation.
+.It Va nomem
+A frame dropped because an allocation failed: a pull-up, a header or
+reply mbuf, a tag, or a Netgraph item, the last seen as a send that
+failed with
+.Er ENOMEM
+or
+.Er ENOBUFS .
+.It Va no_ksock
+A frame ready to send with no
+.Va ksock
+hook, or with that hook gone during the send.
+.It Va commits
+Transactions committed.
+.It Va commits_stale
+Commits refused with
+.Er ESTALE .
+.It Va commits_failed
+Commits refused because a limit was exceeded, with
+.Er ENOSPC .
+.It Va tx_aborts
+Transactions aborted by
+.Cm txabort .
+.It Va tx_forced
+Open transactions aborted by a forced
+.Cm txbegin ;
+these are not counted in
+.Va tx_aborts .
+.It Va hook_gone
+A frame that reached the node on a hook whose private data was
+already gone; it is dropped before any other check.
+On
+.Fx 15.1
+this cannot happen, since a hook's disconnection always runs with the
+node held exclusively; the counter is kept in case that changes.
+.El
+.Ss Port counters Pq Cm getportstats
+.Bl -tag -width "vpc_arp_self_unanswered"
+.It Va port_rx_packets , port_rx_bytes
+Every frame in on
+.Va port- Ns Ar ep ,
+before any check.
+.It Va port_tx_packets , port_tx_bytes
+Frames out of
+.Va port- Ns Ar ep :
+from
+.Va pol- Ns Ar ep ,
+and ARP replies to the guest.
+.It Va eif_rx_packets , eif_rx_bytes
+Every frame in on
+.Va eif- Ns Ar ep ,
+before any check.
+.It Va eif_tx_packets , eif_tx_bytes
+Frames out of
+.Va eif- Ns Ar ep :
+from
+.Va fab- Ns Ar ep ,
+and ARP replies to the router.
+.It Va spoof_src_mac
+From the guest, an Ethernet source other than the bound MAC.
+.It Va spoof_arp_sha
+From the guest, ARP with a sender hardware address other than the bound
+MAC.
+.It Va spoof_arp_spa
+From the guest, ARP with a sender protocol address other than the bound
+IPv4 address or 0.0.0.0.
+.It Va spoof_ip_src
+From the guest, IPv4 from another source than the bound address.
+.It Va ethertype
+From the guest, neither IPv4 nor ARP, or shorter than an Ethernet
+header; from
+.Va pol-
+or
+.Va fab- ,
+shorter than an Ethernet header.
+.It Va ipv4_not_to_gw_mac
+From the guest, IPv4 to another MAC than the gateway's: broadcast,
+multicast or other unicast.
+.It Va arp_self_unanswered
+From the guest, an ARP request for its own address, or whose target is
+its sender's address; never answered.
+.It Va arp_answered
+ARP requests from the guest answered.
+.It Va arp_dropped
+From the guest, ARP that is malformed or not a request, or a request to
+another MAC than broadcast or the gateway's.
+.It Va arp_ratelimited
+From the guest, an ARP request over the port's token bucket.
+.It Va dhcp_reserved
+From the guest, the DHCP shape, dropped in this version.
+.It Va no_policy_peer
+From the guest, IPv4 that passed every check, with no
+.Va pol- Ns Ar ep
+to leave by.
+.It Va no_peer
+A frame from
+.Va pol- , fab-
+or
+.Va eif- ,
+or an ARP reply, with no hook to leave by: the peer hook unconnected or
+gone during the send.
+.It Va eif_bad_src
+From the router, IPv4 from another MAC than the eiface's.
+.It Va vpc_arp_answered
+The router's ARP requests for the guest's address answered.
+.It Va vpc_arp_unanswered
+The router's ARP requests for any other address; never answered.
+.It Va vpc_ethertype
+From the router, neither IPv4 nor ARP, or shorter than an Ethernet
+header.
+.It Va ipv4_malformed
+From the guest, IPv4 whose header cannot be read, so the binding check
+cannot run on it.
+.It Va vpc_arp_dropped
+From the router, ARP that is malformed or not a request.
+.It Va vpc_arp_self_unanswered
+The router's own gratuitous ARP and probes; never answered.
+.It Va pol_tx_packets , pol_tx_bytes
+From the guest, IPv4 handed to the policy peer on
+.Va pol- Ns Ar ep .
+.It Va fab_tx_packets , fab_tx_bytes
+From the router, IPv4 handed to the policy peer on
+.Va fab- Ns Ar ep .
+.El
+.Ss VPC counters Pq Cm getvpcstats
+.Bl -tag -width "vpc_arp_self_unanswered"
+.It Va ovl_rx_packets , ovl_rx_bytes
+Every frame in on
+.Va ovl- Ns Ar vpc ,
+before any check.
+.It Va ovl_tx_packets , ovl_tx_bytes
+Frames out of
+.Va ovl- Ns Ar vpc :
+received frames delivered, and ARP replies to the router.
+.It Va map_miss
+To send, an inner destination with no mapping.
+.It Va oversize
+To send, larger than the VPC's inner MTU.
+.It Va inner_ethertype
+Received, an inner frame that is not Ethernet and IPv4.
+.It Va inner_malformed
+Sent or received, an inner IPv4 header that cannot be read.
+.It Va vpc_arp_answered
+The router's ARP requests on
+.Va ovl-
+answered.
+.It Va vpc_ethertype
+From the router on
+.Va ovl- ,
+neither IPv4 nor ARP, or shorter than an Ethernet header.
+.It Va vpc_arp_dropped
+From the router on
+.Va ovl- ,
+ARP that is malformed or not a request.
+.It Va vpc_arp_self_unanswered
+The router's own gratuitous ARP and probes on
+.Va ovl- ;
+never answered.
+.It Va no_peer
+A received frame that passed every check, or an ARP reply to the
+router, with no
+.Va ovl- Ns Ar vpc
+to leave by.
+.El
+.Sh SYSCTL VARIABLES
+Kernels built with
+.Cd options INVARIANTS
+measure how long each control message holds the node's control lock.
+That hold bounds how long a pending hook connection or disconnection,
+and the packets queued behind it, can wait.
+.Bl -tag -width indent
+.It Va debug.ng_vpc.n Ns Ar id Ns Va .ctl_hold_last_ns
+The last control message's hold, in nanoseconds.
+.It Va debug.ng_vpc.n Ns Ar id Ns Va .ctl_hold_max_ns
+The longest hold since the node was made.
+.El
+.Pp
+.Ar id
+is the node's ID in hexadecimal, as
+.Xr ngctl 8
+shows it.
+.Sh EXAMPLES
+Make a node, configure one VPC, one port, a peer, a mapping and a
+binding, commit, and read the statistics:
+.Bd -literal -offset indent
+ngctl -f - <<'EOF'
+mkpeer . vpc tmp ksock
+name .:tmp vpc0
+rmhook . tmp
+msg vpc0: txbegin { }
+msg vpc0: txsetvpc { tx_id=1 vpc={ vpc_id=7 vni=7 gw_mac=02:00:0a:14:01:01 ovl_mac=02:00:00:fd:00:07 inner_mtu=1390 } }
+msg vpc0: txsetport { tx_id=1 port={ ep_id=17 vpc_id=7 mac=02:00:00:00:00:11 eif_mac=02:ee:00:00:00:11 ipv4=10.20.1.11 } }
+msg vpc0: txsetlocal { tx_id=1 local=10.98.0.1 }
+msg vpc0: txsetpeers { tx_id=1 npeers=1 peers=[ { addr=10.98.0.2 } ] }
+msg vpc0: txaddmap { tx_id=1 nmaps=1 maps=[ { vpc_id=7 dst=10.20.2.5 vtep=10.98.0.2 } ] }
+msg vpc0: txaddbind { tx_id=1 nbinds=1 binds=[ { outer_src=10.98.0.2 vni=7 inner_src=10.20.2.5 } ] }
+msg vpc0: txcommit { tx_id=1 base_generation=0 }
+msg vpc0: getstats
+msg vpc0: getportstats { }
+EOF
+.Ed
+.Pp
+The commit and the reads reply:
+.Bd -literal -offset indent
+Rec'd response "txcommit" (805306382) from "[e1]:":
+Args:	{ generation=1 nports=1 nvpcs=1 npeers=1 nmaps=1 nbinds=1 }
+Rec'd response "getstats" (805306384) from "[e1]:":
+Args:	{ generation=1 nports=1 nvpcs=1 npeers=1 nmaps=1 nbinds=1 commits=1 }
+Rec'd response "getportstats" (805306385) from "[e1]:":
+Args:	{ generation=1 total=1 returned=1 next_index=1 entries=[ { ep_id=17 vpc_id=7 } ] }
+.Ed
+.Pp
+Reset one port's counters, the node's, and the first page of ports:
+.Bd -literal -offset indent
+ngctl msg vpc0: resetstats '{ what=0x2 id=17 }'
+ngctl msg vpc0: resetstats '{ what=0x1 }'
+ngctl msg vpc0: resetstatspage '{ what=0x2 }'
+.Ed
+.Sh DIAGNOSTICS
+Control messages fail with:
+.Bl -tag -width "EOVERFLOW"
+.It Er EINVAL
+A request of the wrong size, a reserved field or flag bit set, an id,
+VNI, MAC, address or MTU out of range, a peer that is the host's own
+address or loopback, or an unknown
+.Va kind
+or
+.Va what .
+.It Er ENOENT
+No such transaction, or no such port, VPC, mapping or binding where one
+is required.
+.It Er EEXIST
+The VNI belongs to another VPC.
+.It Er EBUSY
+A transaction is already open, or a VPC still has ports, mappings or
+bindings.
+.It Er ENOSPC
+A table cap would be exceeded.
+.It Er ESTALE
+The
+.Va base_generation
+is not the active generation, or the requested generation is not
+beyond it.
+.It Er EOVERFLOW
+The generation the transaction would commit is
+.Dv UINT64_MAX ;
+no later commit would then be possible.
+.It Er ENOMEM
+A hook could not be made.
+.It Er EPERM
+A node was asked for outside the host's VNET.
+.El
+.Sh SEE ALSO
+.Xr netgraph 4 ,
+.Xr ng_eiface 4 ,
+.Xr ng_ether 4 ,
+.Xr ng_ksocket 4 ,
+.Xr ng_socket 4 ,
+.Xr ngctl 8 ,
+.Xr counter 9
+.Sh HISTORY
+The
+.Nm
+node type first appeared in December 2026, as part of vnetfabric.
+It is maintained out of the
+.Fx
+source tree.
+.Sh AUTHORS
+.An zombocoder Aq Mt zombocoder@gmail.com
+.Sh CAVEATS
+The node can be made only in the host's VNET, prison0.
+.Pp
+Only IPv4 is supported; IPv6 from a guest is dropped and counted.
+.Pp
+A
+.Va net.graph.recvspace
+lowered below its default of 20480 bytes is unsupported: pages are sized
+for the default, and one may not fit a smaller buffer.
+A raised one is harmless.
+.Pp
+Every VXLAN datagram leaves from the ksocket's bound port, 4789: the
+outer source port is not hashed per flow.
+.Pp
+Never remove an
+.Xr ng_socket 4
+hook while sending on it: this was seen once to panic the stock kernel.
+.Pp
+The node sends and receives every VXLAN datagram through one
+.Xr ng_ksocket 4 ,
+whose work runs in one Netgraph queue thread, shared by the transmit and
+receive paths.
+On the reference host the send side saturates that thread at about
+149000 packets per second of 64-byte datagrams, or about 82000 at 1408
+bytes.
+Bidirectional load was not measured.
+This was accepted for this version.
+.Sh BUGS
+.Xr ng_ksocket 4
+queues every frame the node sends it and reports the socket's send
+errors to no one.
+A datagram the socket could not send, for example to an unreachable
+VTEP, is counted in
+.Va ksock_tx_packets
+like any other and shows only in the socket's own statistics.
+.Pp
+The parse types of the variable-length messages read an array's length
+from the count field in the same message and do not check it against
+the message's size, because the length callback of the
+.Nm netgraph
+parse framework cannot tell which direction it parses in.
+A crafted
+.Dv NGM_BINARY2ASCII
+request whose count exceeds what it carries makes the kernel read past
+the message.
+Only host root can send it.
+The complete fix needs an upstream change to that framework.

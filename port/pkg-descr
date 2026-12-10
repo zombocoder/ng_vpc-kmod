@@ -1,0 +1,21 @@
+ng_vpc is a FreeBSD Netgraph node type for an L3-only VPC overlay.  One
+node runs per host, in the host VNET, and provides the parts of a VPC
+that the stock stack does not.
+
+Guests attach through ports.  The node guards each port (only the bound
+MAC and IPv4 address may send), answers ARP for them from a local table
+so that no broadcast reaches the fabric, and forwards traffic either to
+a local peer or into a VXLAN overlay.  Overlay traffic is carried over
+one ng_ksocket UDP socket; the VNI selects the VPC, the outer source
+address is bound to a known peer, and a controller-supplied table maps
+an inner destination address to the host that runs it.
+
+The module compiles nothing itself.  VPCs, ports, mappings, peers and
+bindings arrive over its Netgraph control socket and are published as a
+single immutable generation by one pointer swap, under an optimistic
+concurrency check.  Every control message is read-only and does bounded
+work, so packets never wait on control.  Unknown objects, missing peers
+and malformed frames are dropped and counted, never forwarded.
+
+A freshly constructed node forwards nothing until a generation is
+committed.  Counters are kept per port, per VPC and per node.
