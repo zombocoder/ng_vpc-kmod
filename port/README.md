@@ -17,7 +17,8 @@ no differences. The package `ng-vpc-0.2.0.1501000.pkg` (categories
 `kld net`) lists `ng_vpc.ko` under `/boot/modules` and `ng_vpc.4.gz`.
 
 `distinfo` is made with `make makesum` from the tarball GitHub serves for
-the tag and committed after it, because the tag cannot contain the hash of its own tarball.
+the tag and committed after it, because the tag cannot contain the hash
+of its own tarball.
 
 ## Not done
 
