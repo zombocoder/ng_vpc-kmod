@@ -298,7 +298,7 @@ VPC's
 .Va no_peer .
 Nothing received ever leaves through the socket again.
 .Ss The underlay socket
-The node owns one UDP socket per node, in the host's VNET, bound to the
+Each node owns one UDP socket, in the host's VNET, bound to the
 active generation's
 .Va local
 address and port 4789.
@@ -640,6 +640,12 @@ or
 also an
 .Fn ip_output
 that failed so.
+An
+.Er ENOBUFS
+from
+.Fn ip_output
+is often a full underlay interface queue rather than memory
+exhaustion.
 .It Va no_underlay
 A frame ready to send while the node has no underlay socket
 .Pq Va local No 0 .
@@ -653,7 +659,11 @@ or
 with no route to the VTEP, or the firewall.
 .It Va icmp_err
 An ICMP error received about a datagram from the underlay socket.
-It only counts; an unconnected tunnel socket may never see one.
+It only counts.
+The socket is unconnected, so the exact lookup in
+.Fn udp_common_ctlinput
+misses it, but the wildcard lookup that follows finds it and
+delivers the error to the socket's ICMP callback.
 .It Va commits
 Transactions committed.
 .It Va commits_stale

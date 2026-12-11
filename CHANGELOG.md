@@ -12,6 +12,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inline through the UDP tunnelling callback; send runs inline through
   `ip_output`. The socket follows `local`: a commit that changes it binds
   the new socket first and fails, changing nothing, if it cannot.
+- `txcommit` can now fail with `EADDRNOTAVAIL` or `EADDRINUSE` when the
+  underlay socket for a changed `local` cannot be bound. The failure is
+  counted in `commits_failed` and nothing changes.
 - ABI version 2. Control clients of 0.1.0 are not compatible.
 - Outer datagrams are sent with Don't Fragment set. An outer datagram
   that does not fit the underlay MTU fails and is counted as `tx_error`
