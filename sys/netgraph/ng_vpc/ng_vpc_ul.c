@@ -6,7 +6,8 @@
  * ng_vpc - the underlay socket: one kernel UDP socket per node, bound
  * to the active generation's local:NG_VPC_VXLAN_PORT, which receives
  * through the UDP tunnelling callback (udp_set_kernel_tunneling(9), as
- * if_vxlan does) with no socket buffer and no queue.
+ * if_vxlan does) with no socket buffer and no queue.  The callback,
+ * ngvpc_ul_input(), is the receive path (ng_vpc_ovl.c).
  *
  * Its life follows local (ng_vpc_gen.c, TX_COMMIT): a commit that
  * changes local prepares the new socket first (created, callbacks
@@ -158,28 +159,6 @@ ngvpc_ul_get(priv_p priv)
 	NET_EPOCH_ASSERT();
 	return ((struct socket *)atomic_load_acq_ptr(
 	    (volatile uintptr_t *)&priv->ul_so));
-}
-
-/*
- * The tunnelling callback, from udp_append(): inside the net epoch,
- * curvnet the socket's, m starting at the outer IPv4 header and off
- * its length, the UDP header after it.  For now it counts the datagram
- * (its UDP payload in bytes) and drops it; the receive path (spec
- * section 6.1) takes its place.  It always consumes m.
- */
-bool
-ngvpc_ul_input(struct mbuf *m, int off, struct inpcb *inp __unused,
-    const struct sockaddr *sa __unused, void *ctx)
-{
-	priv_p priv = ctx;
-	int len;
-
-	NET_EPOCH_ASSERT();
-	len = m->m_pkthdr.len - off - (int)sizeof(struct udphdr);
-	NGV_CTR(priv, underlay_rx_packets, 1);
-	NGV_CTR(priv, underlay_rx_bytes, len > 0 ? len : 0);
-	m_freem(m);
-	return (true);
 }
 
 /*

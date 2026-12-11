@@ -391,11 +391,16 @@ int	ngvpc_rx_eif(priv_p priv, struct ng_vpc_hookpriv *hp, hook_p hook,
 	    struct mbuf *m);
 
 /*
- * The overlay path (ng_vpc_ovl.c): ovl- in (send, spec section 6.3, and
- * the router's ARP, 6.4).  Called as the port paths are, above.
+ * The overlay paths (ng_vpc_ovl.c): ovl- in (send, spec section 6.3,
+ * and the router's ARP, 6.4), called as the port paths are, above; the
+ * receive path (6.1) is the underlay socket's callback, ngvpc_ul_input()
+ * below.  ngvpc_mbuf_scrub() clears a packet header of the VNET it
+ * leaves (tags, checksum state, rcvif, flow id and hash, protocol and
+ * link-level flags) and sets FIB 0.
  */
 int	ngvpc_rx_ovl(priv_p priv, struct ng_vpc_hookpriv *hp, hook_p hook,
 	    struct mbuf *m);
+void	ngvpc_mbuf_scrub(struct mbuf *m);
 
 /* Endpoint hook sets: node life, newhook, disconnect. */
 void	ngvpc_eph_init(priv_p priv);
@@ -422,9 +427,10 @@ void	ngvpc_ovl_fini(priv_p priv);
  *   ngvpc_ul_close:   ngvpc_ul_publish(priv, NULL, 0).
  * Data side, inside the net epoch:
  *   ngvpc_ul_get:     the node's socket, or NULL; one load per packet.
- *   ngvpc_ul_input:   the tunnelling callback (udp_tun_func_t): the
- *                     mbuf starts at the outer IPv4 header, off is its
- *                     length; always consumes it.
+ *   ngvpc_ul_input:   the tunnelling callback (udp_tun_func_t), the
+ *                     receive path, in ng_vpc_ovl.c: the mbuf starts at
+ *                     the outer IPv4 header, off is its length; always
+ *                     consumes it.
  *   ngvpc_ul_icmp:    the ICMP error callback (udp_tun_icmp_t).
  */
 int	ngvpc_ul_prepare(priv_p priv, uint32_t addr, struct socket **sop);
