@@ -6,7 +6,8 @@ Guests attach through ports.  The node guards each port (only the bound
 MAC and IPv4 address may send), answers ARP for them from a local table
 so that no broadcast reaches the fabric, and forwards traffic either to
 a local peer or into a VXLAN overlay.  Overlay traffic is carried over
-one ng_ksocket UDP socket; the VNI selects the VPC, the outer source
+one UDP socket the node owns, sent and received without a queue in
+between; the VNI selects the VPC, the outer source
 address is bound to a known peer, and a controller-supplied table maps
 an inner destination address to the host that runs it.
 

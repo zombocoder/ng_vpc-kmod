@@ -11,15 +11,14 @@ two move independently.
 ## Build checked
 
 `make package` builds on FreeBSD 15.1-RELEASE-p8 (userland only; nothing
-is loaded) from the tarball GitHub serves for the `v0.1.0` tag. The kernel
+is loaded) from a tarball of the `v0.2.0` tree. The kernel
 module and man page build with `-Werror`, and `make check-plist` finds no
-differences. The package `ng-vpc-0.1.0.1501000.pkg` (categories `kld net`)
-lists `ng_vpc.ko` under `/boot/modules` and `ng_vpc.4.gz`. `portlint -C`
-reports 0 fatal errors and one warning, a suggestion to set
-`DEVELOPER=yes`.
+differences. The package `ng-vpc-0.2.0.1501000.pkg` (categories `kld net`)
+lists `ng_vpc.ko` under `/boot/modules` and `ng_vpc.4.gz`. `portlint` was not run for 0.2.0.
 
-`distinfo` is made with `make makesum` from that tarball and committed
-after the tag, because the tag cannot contain the hash of its own tarball.
+`distinfo` is made with `make makesum` from the tarball GitHub serves for
+the tag and committed after it (it still holds the v0.1.0 entry until
+then), because the tag cannot contain the hash of its own tarball.
 
 ## Not done
 

@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 zombocoder <zombocoder@gmail.com>
 .\"
-.Dd December 9, 2026
+.Dd December 11, 2026
 .Dt NG_VPC 4
 .Os
 .Sh NAME
@@ -36,9 +36,9 @@ per endpoint and one for the overlay: no ARP ever crosses the node.
 .It
 A VXLAN
 .Em overlay
-over one
+over one UDP socket that the node owns itself, with no
 .Xr ng_ksocket 4
-UDP socket.
+node in the data path.
 Frames the VPC router sends toward a remote endpoint are encapsulated
 by mapping
 .Pq VPC and inner destination to VTEP ,
@@ -112,13 +112,18 @@ The
 hook of the VPC's overlay
 .Xr ng_eiface 4 ,
 also in the VPC router's VNET.
-.It Va ksock
-One per node: an
-.Xr ng_ksocket 4
-of type
-.Li inet/dgram/udp ,
-bound to the host's mesh address and port 4789.
 .El
+.Pp
+There is no hook for the underlay: the node owns a UDP socket, bound to
+the generation's
+.Va local
+address and port 4789, which follows
+.Va local
+(see
+.Sx The underlay socket ) .
+A hook named
+.Va ksock ,
+which version 0.1.0 had, is refused like any other unknown name.
 .Sh PACKET PROCESSING
 A frame is judged against the active generation alone, loaded once for
 the whole frame.
@@ -240,32 +245,37 @@ A datagram or frame larger than the VPC's inner MTU, by default 1390,
 is
 .Va oversize :
 the node never fragments.
-The frame is then prefixed with a VXLAN header carrying the VPC's VNI,
-tagged with the VTEP's address and port 4789, and sent by
-.Va ksock ;
-with no
-.Va ksock
-hook it is
-.Va no_ksock .
-Every datagram leaves from the ksocket's bound port.
-.Ss Overlay to VPC: ksock
+Everything that belongs to the router's VNET is then removed from the
+frame's packet header: every mbuf tag, including the firewall's,
+checksum offload flags, the receiving interface, protocol flags such as
+.Dv M_SKIP_FIREWALL ,
+the flow hash, and the FIB, which becomes the host's FIB 0.
+The frame is prefixed with a VXLAN header carrying the VPC's VNI and an
+outer IPv4 and UDP header, and handed directly to
+.Fn ip_output
+in the host's VNET, in the caller's context: no socket buffer, queue or
+thread is involved.
+The outer source address is
+.Va local
+and the source and destination ports are 4789; the TTL is the host's
+default; the UDP checksum is 0, as RFC 7348 allows for IPv4.
+The Don't Fragment bit is set, so a datagram that does not fit the route
+is never fragmented: see
+.Sx The underlay socket .
+With no underlay socket
+.Pq Va local No 0
+the frame is
+.Va no_underlay .
+.Ss Overlay to VPC: the underlay socket
+The node receives each datagram for its socket in the context that
+delivered it, through the kernel's UDP tunnelling callback, with no
+queue between.
 The checks run in this order, each with its node counter.
-A zero-length frame, the ksocket's end-of-file marker, is
-.Va zero_len_eof .
-No
-.Xr ng_ksocket 4
-sockaddr tag is
-.Va no_tag ;
-a tag of the wrong length, address length or family, or naming another
-node than the ksocket on
-.Va ksock ,
-is
-.Va bad_tag .
 An outer source address that is not an installed peer, or is the
 host's own address or in 127.0.0.0/8, is
 .Va peer_unknown ;
 the outer source port plays no part.
-Fewer than 8 bytes, or the VXLAN I flag clear, is
+Fewer than 8 bytes of payload, or the VXLAN I flag clear, is
 .Va not_vxlan ;
 a VNI of no VPC is
 .Va unknown_vni .
@@ -276,15 +286,71 @@ with a sane header, else
 Last, the outer source, VNI and inner source must be an installed
 binding, else
 .Va binding_miss .
-An admitted frame leaves only by
+An admitted frame is stripped of its outer headers and of everything the
+host's stack put on it: all mbuf tags, checksum flags, receiving
+interface, protocol flags and flow hash are cleared, so the router's
+VNET verifies the inner checksums itself.
+It then leaves only by
 .Va ovl- Ns Ar vpc
 of that VNI, with its destination MAC set to the overlay eiface's MAC
 and its source MAC to the gateway MAC; with no such hook it is the
 VPC's
 .Va no_peer .
-Nothing received ever leaves by
-.Va ksock
-again.
+Nothing received ever leaves through the socket again.
+.Ss The underlay socket
+The node owns one UDP socket per node, in the host's VNET, bound to the
+active generation's
+.Va local
+address and port 4789.
+The port is fixed: there is no option for it, and every datagram leaves
+from it.
+The socket follows
+.Va local .
+A commit that changes
+.Va local
+first creates and binds the new socket, and fails, changing nothing,
+if it cannot
+.Pq Er EADDRNOTAVAIL , Er EADDRINUSE ;
+only then does it publish the generation, and the old socket is closed
+once no packet can still use it.
+A commit that leaves
+.Va local
+alone never touches the socket;
+.Va local
+0 closes it, after which nothing is received and every send is
+.Va no_underlay .
+.Pp
+Datagrams are sent with the Don't Fragment bit set.
+An outer datagram that does not fit the MTU of the underlay interface
+that the route to the VTEP uses fails with
+.Er EMSGSIZE
+and is counted as
+.Va tx_error ;
+it is never fragmented.
+The underlay MTU must therefore be at least the inner MTU plus 50 bytes
+(outer IPv4 20, UDP 8, VXLAN 8, inner Ethernet 14): 1440 for the default
+inner MTU of 1390.
+Set the underlay interface's MTU so, or oversize frames show up as
+.Va tx_error
+at once.
+Unlike version 0.1.0, a send error reaches the node and is counted.
+.Pp
+Where the work runs: receive runs in the delivery context of the
+underlay, which for a
+.Xr wg 4
+underlay is one task per WireGuard peer, so received datagrams from
+different peers are processed concurrently and those of one peer in
+order.
+Send runs on the overlay eiface's transmit drainer, one per overlay
+interface, which also carries the host's firewall and the underlay's
+own output; senders on different overlays run concurrently.
+The node adds no queue or lock of its own to either path.
+The
+.Xr ng_eiface 4
+node of an overlay is a meeting point of both directions: its transmit
+and its delivery of received frames exclude each other inside Netgraph,
+so whichever arrives second may be queued to a Netgraph queue thread.
+This is a known limit of this version, not a drop.
 .Sh GENERATIONS AND TRANSACTIONS
 All configuration lives in one immutable generation: ports, VPCs, the
 host's own mesh address, the peer set, mappings, bindings and limits.
@@ -536,33 +602,13 @@ and lose no increment, but a reset is not atomic across counters.
 No control message does work that grows with the table: a page holds
 the control lock as long as a stats page does.
 .Ss Node counters Pq Cm getstats
-.Bl -tag -width "ksock_rx_packets"
-.It Va ksock_rx_packets , ksock_rx_bytes
-Every frame in on
-.Va ksock ,
-before any check, and its length, the UDP payload.
-.It Va ksock_tx_packets , ksock_tx_bytes
-Every datagram the node handed to
-.Va ksock ,
+.Bl -tag -width "underlay_rx_packets"
+.It Va underlay_rx_packets , underlay_rx_bytes
+Every datagram the underlay socket delivered, before any check, and its
+UDP payload length.
+.It Va underlay_tx_packets , underlay_tx_bytes
+Every datagram the node handed to the underlay and the stack accepted,
 VXLAN header included.
-This does not mean the socket sent it; see
-.Sx BUGS .
-.It Va zero_len_eof
-A zero-length frame on
-.Va ksock ,
-the end-of-file marker of
-.Xr ng_ksocket 4 .
-Not an attack.
-.It Va no_tag
-A frame on
-.Va ksock
-without a sockaddr tag, including a datagram
-.Xr ng_ksocket 4
-failed to allocate a tag for.
-.It Va bad_tag
-A sockaddr tag of the wrong length, address length or family, or one
-naming another node than the ksocket on
-.Va ksock .
 .It Va peer_unknown
 A received datagram whose outer source is not an installed peer, or is
 the host's own address or in 127.0.0.0/8.
@@ -590,11 +636,24 @@ reply mbuf, a tag, or a Netgraph item, the last seen as a send that
 failed with
 .Er ENOMEM
 or
-.Er ENOBUFS .
-.It Va no_ksock
-A frame ready to send with no
-.Va ksock
-hook, or with that hook gone during the send.
+.Er ENOBUFS ;
+also an
+.Fn ip_output
+that failed so.
+.It Va no_underlay
+A frame ready to send while the node has no underlay socket
+.Pq Va local No 0 .
+.It Va tx_error
+A datagram the stack refused to send, for any reason but memory:
+.Er EMSGSIZE
+when it exceeds the underlay MTU with DF set,
+.Er EHOSTUNREACH
+or
+.Er ENETUNREACH
+with no route to the VTEP, or the firewall.
+.It Va icmp_err
+An ICMP error received about a datagram from the underlay socket.
+It only counts; an unconnected tunnel socket may never see one.
 .It Va commits
 Transactions committed.
 .It Va commits_stale
@@ -602,7 +661,10 @@ Commits refused with
 .Er ESTALE .
 .It Va commits_failed
 Commits refused because a limit was exceeded, with
-.Er ENOSPC .
+.Er ENOSPC ,
+or because the underlay socket for a new
+.Va local
+could not be made or bound.
 .It Va tx_aborts
 Transactions aborted by
 .Cm txabort .
@@ -769,7 +831,7 @@ Make a node, configure one VPC, one port, a peer, a mapping and a
 binding, commit, and read the statistics:
 .Bd -literal -offset indent
 ngctl -f - <<'EOF'
-mkpeer . vpc tmp ksock
+mkpeer . vpc tmp port-17
 name .:tmp vpc0
 rmhook . tmp
 msg vpc0: txbegin { }
@@ -803,11 +865,11 @@ ngctl msg vpc0: resetstatspage '{ what=0x2 }'
 .Ed
 .Sh DIAGNOSTICS
 Control messages fail with:
-.Bl -tag -width "EOVERFLOW"
+.Bl -tag -width "EADDRNOTAVAIL"
 .It Er EINVAL
 A request of the wrong size, a reserved field or flag bit set, an id,
 VNI, MAC, address or MTU out of range, a peer that is the host's own
-address or loopback, or an unknown
+address or loopback, an unknown hook name, or an unknown
 .Va kind
 or
 .Va what .
@@ -834,13 +896,23 @@ no later commit would then be possible.
 A hook could not be made.
 .It Er EPERM
 A node was asked for outside the host's VNET.
+.It Er EADDRNOTAVAIL
+.Pq Cm txcommit
+The generation's
+.Va local
+is not an address of this host, so the underlay socket cannot be bound.
+.It Er EADDRINUSE
+.Pq Cm txcommit
+Another socket holds
+.Va local
+port 4789.
 .El
 .Sh SEE ALSO
 .Xr netgraph 4 ,
 .Xr ng_eiface 4 ,
 .Xr ng_ether 4 ,
-.Xr ng_ksocket 4 ,
 .Xr ng_socket 4 ,
+.Xr wg 4 ,
 .Xr ngctl 8 ,
 .Xr counter 9
 .Sh HISTORY
@@ -863,31 +935,47 @@ lowered below its default of 20480 bytes is unsupported: pages are sized
 for the default, and one may not fit a smaller buffer.
 A raised one is harmless.
 .Pp
-Every VXLAN datagram leaves from the ksocket's bound port, 4789: the
-outer source port is not hashed per flow.
+Every VXLAN datagram leaves from port 4789: the outer source port is not
+hashed per flow.
+.Pp
+The underlay MTU must be at least the inner MTU plus 50 bytes: see
+.Sx The underlay socket .
 .Pp
 Never remove an
 .Xr ng_socket 4
 hook while sending on it: this was seen once to panic the stock kernel.
 .Pp
-The node sends and receives every VXLAN datagram through one
-.Xr ng_ksocket 4 ,
-whose work runs in one Netgraph queue thread, shared by the transmit and
-receive paths.
-On the reference host the send side saturates that thread at about
-149000 packets per second of 64-byte datagrams, or about 82000 at 1408
-bytes.
-Bidirectional load was not measured.
-This was accepted for this version.
+Receive runs in the underlay's delivery context, one WireGuard peer at
+a time; send runs on the overlay eiface's drainer, one per overlay; and
+the overlay's
+.Xr ng_eiface 4
+node may queue either direction to a Netgraph queue thread when both meet
+in it.
+Packet rates on these paths have not been measured for this version.
+.Sh CHANGES IN 0.2.0
+The ABI version is 2; version 0.2.0 is not binary compatible with
+0.1.0 control clients.
+The node no longer uses
+.Xr ng_ksocket 4 :
+the
+.Va ksock
+hook is gone, the node needs no other module, and the underlay socket
+follows
+.Va local .
+Datagrams leave with the Don't Fragment bit set, where 0.1.0 let an
+oversize one fragment.
+The node counters
+.Va ksock_rx_packets , ksock_rx_bytes , ksock_tx_packets ,
+.Va ksock_tx_bytes , zero_len_eof , no_tag , bad_tag
+and
+.Va no_ksock
+are removed.
+The new ones are
+.Va underlay_rx_packets , underlay_rx_bytes , underlay_tx_packets ,
+.Va underlay_tx_bytes , no_underlay , tx_error
+and
+.Va icmp_err .
 .Sh BUGS
-.Xr ng_ksocket 4
-queues every frame the node sends it and reports the socket's send
-errors to no one.
-A datagram the socket could not send, for example to an unreachable
-VTEP, is counted in
-.Va ksock_tx_packets
-like any other and shows only in the socket's own statistics.
-.Pp
 The parse types of the variable-length messages read an array's length
 from the count field in the same message and do not check it against
 the message's size, because the length callback of the
