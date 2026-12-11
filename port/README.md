@@ -22,6 +22,7 @@ then), because the tag cannot contain the hash of its own tarball.
 
 ## Not done
 
-`poudriere testport` has not been run. `portlint` has not been run for
-0.2.0: the build machine had neither the package nor network access to
-install it.
+`poudriere testport` has not been run.
+
+`portlint -AC` (2.25.0) reports only the missing `distinfo` entry for
+0.2.0 before the tag; it is re-run once `distinfo` is made.
