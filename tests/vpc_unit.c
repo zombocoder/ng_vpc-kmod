@@ -23,6 +23,7 @@
 
 #include <netgraph/ng_vpc/ng_vpc_frame.h>
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -721,6 +722,67 @@ ut_vxlan_roundtrip(void)
 	CHECK(memcmp(h, want7, 8) == 0);
 }
 
+/* ---- spec 6.3: the outer IPv4/UDP header ---------------------------- */
+
+static void
+ut_outer_build_fields(void)
+{
+	static const uint8_t want[NGVPC_OUTER_HDR_LEN] = {
+		/* IPv4: v4 IHL 5, TOS 0, len 128, id 0, DF, TTL 64, UDP */
+		0x45, 0x00, 0x00, 0x80, 0x00, 0x00, 0x40, 0x00,
+		0x40, 0x11, 0x00, 0x00,
+		198, 18, 0, 1,			/* src */
+		198, 18, 0, 9,			/* dst */
+		/* UDP: 4789 -> 4789, len 108, checksum 0 */
+		0x12, 0xb5, 0x12, 0xb5, 0x00, 0x6c, 0x00, 0x00,
+	};
+	uint8_t h[NGVPC_OUTER_HDR_LEN + 4];
+	size_t i;
+
+	memset(h, 0xa5, sizeof(h));
+	CHECK_V(ngvpc_outer_build(h, NGVPC_OUTER_HDR_LEN, ip("198.18.0.1"),
+	    ip("198.18.0.9"), 100, 64), 0);
+	for (i = 0; i < NGVPC_OUTER_HDR_LEN; i++)
+		if (h[i] != want[i]) {
+			printf("    byte %zu: 0x%02x, want 0x%02x\n", i, h[i],
+			    want[i]);
+			CHECK(h[i] == want[i]);
+		}
+	/* Nothing past the header is written. */
+	for (i = NGVPC_OUTER_HDR_LEN; i < sizeof(h); i++)
+		CHECK(h[i] == 0xa5);
+	CHECK(be16dec(h + 2) == 128);
+	CHECK(be16dec(h + 6) == 0x4000);
+	CHECK(be16dec(h + 24) == 108);
+}
+
+static void
+ut_outer_build_short_buf(void)
+{
+	uint8_t h[NGVPC_OUTER_HDR_LEN];
+
+	memset(h, 0xa5, sizeof(h));
+	CHECK_V(ngvpc_outer_build(h, NGVPC_OUTER_HDR_LEN - 1, ip("198.18.0.1"),
+	    ip("198.18.0.9"), 100, 64), EINVAL);
+	CHECK(h[0] == 0xa5);
+}
+
+static void
+ut_outer_build_too_long(void)
+{
+	uint8_t h[NGVPC_OUTER_HDR_LEN];
+
+	/* 28 + 65507 is the longest datagram. */
+	CHECK_V(ngvpc_outer_build(h, sizeof(h), ip("198.18.0.1"),
+	    ip("198.18.0.9"), 65507, 64), 0);
+	CHECK(be16dec(h + 2) == 0xffff);
+	CHECK(be16dec(h + 24) == 65515);
+	CHECK_V(ngvpc_outer_build(h, sizeof(h), ip("198.18.0.1"),
+	    ip("198.18.0.9"), 65508, 64), EINVAL);
+	CHECK_V(ngvpc_outer_build(h, sizeof(h), ip("198.18.0.1"),
+	    ip("198.18.0.9"), 0xffff, 64), EINVAL);
+}
+
 static enum ngvpc_verdict
 inner(const uint8_t *f, size_t len)
 {
@@ -1143,6 +1205,9 @@ static const struct {
 	T(ut_vxlan_short),
 	T(ut_vxlan_reserved_ignored),
 	T(ut_vxlan_roundtrip),
+	T(ut_outer_build_fields),
+	T(ut_outer_build_short_buf),
+	T(ut_outer_build_too_long),
 	T(ut_inner_ok_and_ethertype),
 	T(ut_inner_bad_version),
 	T(ut_inner_bad_ihl),

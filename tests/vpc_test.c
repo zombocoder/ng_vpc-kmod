@@ -14,6 +14,7 @@
 
 #include <sys/param.h>
 #include <sys/endian.h>
+#include <sys/ioctl.h>
 #include <sys/jail.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
@@ -24,13 +25,17 @@
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
+#include <netinet/udp.h>
+#include <net/bpf.h>
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 
 #include <netgraph.h>
+#include <netgraph/ng_tag.h>
 #include <netgraph/ng_tee.h>
 
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <poll.h>
 #include <pthread.h>
@@ -3910,14 +3915,14 @@ test_hook_gone_window(struct vpc_ctx *c)
  * host itself and loopback.  The aliases are added once, if missing,
  * and removed at exit.
  *
- * Extra nodes, extra sockets and a second vpc node are recorded in ov
- * and removed by ov_cleanup() after the case, whether it passed or not.
- * No socket hook is removed while anything sends on it (observed once
- * to panic; see disconnect_race).
+ * Extra nodes, extra sockets, a second vpc node and the host changes a
+ * case makes (routes, interfaces, PF) are recorded in ov and undone by
+ * ov_cleanup() after the case, whether it passed or not.  No socket
+ * hook is removed while anything sends on it (observed once to panic;
+ * see disconnect_race).
  *
- * Until the send path is ported to the underlay socket (Task 4 of the
- * v0.2.0 plan), its cases are kept below under #if 0, each naming that
- * task.
+ * gen_atomic_under_load waits under #if 0 for its port to the underlay
+ * socket (Task 5 of the v0.2.0 plan).
  */
 #define	OV_VPC		7
 #define	OV_VNI		7
@@ -3959,6 +3964,8 @@ static struct {
 	char		eif[NG_NODESIZ]; /* an eiface node's name, or "" */
 	char		ifn[IFNAMSIZ];	/* its ifnet, or "" */
 	pid_t		lpid;		/* a listener in the jail, or 0 */
+	char		undo[8][160];	/* shell commands, run last first */
+	int		nundo;
 } ov;
 
 
@@ -3971,7 +3978,6 @@ ov_fd(int fd)
 	return (fd);
 }
 
-#if 0	/* Task 4: gen_atomic_under_load names its nodes with it */
 /* Remove node path after the case. */
 static void
 ov_node(const char *fmt, ...) __printflike(1, 2);
@@ -3986,7 +3992,6 @@ ov_node(const char *fmt, ...)
 	vsnprintf(ov.node[ov.nnode++], NG_PATHSIZ, fmt, ap);
 	va_end(ap);
 }
-#endif
 
 /* Run the shell command fmt: 0 if it exited 0, else -1. */
 static int
@@ -4001,6 +4006,23 @@ ov_sh(const char *fmt, ...)
 	vsnprintf(cmd, sizeof(cmd), fmt, ap);
 	va_end(ap);
 	return (system(cmd) == 0 ? 0 : -1);
+}
+
+/* Run the shell command fmt at cleanup, after the jail is down. */
+static void
+ov_undo(const char *fmt, ...) __printflike(1, 2);
+static void
+ov_undo(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (ov.nundo >= (int)nitems(ov.undo)) {
+		printf("    ov_undo: no room for %s\n", fmt);
+		return;
+	}
+	va_start(ap, fmt);
+	vsnprintf(ov.undo[ov.nundo++], sizeof(ov.undo[0]), fmt, ap);
+	va_end(ap);
 }
 
 /* Run cmd every 100 ms until it exits 0, at most 30 s: 0, or -1. */
@@ -4069,6 +4091,8 @@ ov_cleanup(struct vpc_ctx *c)
 	int i;
 
 	ov_jail_down();
+	for (i = ov.nundo - 1; i >= 0; i--)
+		(void)system(ov.undo[i]);
 	for (i = ov.nnode - 1; i >= 0; i--)
 		if (c->cs >= 0)
 			(void)NgSendAsciiMsg(c->cs, ov.node[i], "shutdown");
@@ -4076,7 +4100,7 @@ ov_cleanup(struct vpc_ctx *c)
 		close(ov.fd[i]);
 	if (ov.c2_up)
 		vpc_teardown(&ov.c2);
-	ov.nfd = ov.nnode = ov.c2_up = 0;
+	ov.nfd = ov.nnode = ov.c2_up = ov.nundo = 0;
 }
 
 static int
@@ -4340,20 +4364,108 @@ ov_vctr(struct vpc_ctx *c, uint32_t vpc, int idx)
 	}								\
 } while (0)
 
-#if 0	/* Task 4: the send path through ip_output */
+/*
+ * A bpf(4) reader on lo0 (DLT_NULL), in immediate mode: it sees each
+ * datagram looped there once, with the IPv4 header as ip_output() sent
+ * it.  *blen is the buffer size every read must use.
+ */
+static int
+ov_bpf_open(u_int *blen)
+{
+	struct ifreq ifr;
+	u_int on = 1;
+	int fd;
+
+	if ((fd = ov_fd(open("/dev/bpf", O_RDONLY))) < 0)
+		return (-1);
+	memset(&ifr, 0, sizeof(ifr));
+	strlcpy(ifr.ifr_name, "lo0", sizeof(ifr.ifr_name));
+	if (ioctl(fd, BIOCSETIF, &ifr) < 0 ||
+	    ioctl(fd, BIOCIMMEDIATE, &on) < 0 ||
+	    ioctl(fd, BIOCGBLEN, blen) < 0)
+		return (-1);
+	return (fd);
+}
+
+/*
+ * The outer IPv4 and UDP headers of the first UDP datagram src -> dst
+ * to port 4789 that fd sees within ms, into hdr: 0, or -1 if none came.
+ */
+static int
+ov_bpf_outer(int fd, u_int blen, uint32_t src, uint32_t dst, int ms,
+    uint8_t hdr[28])
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	const struct bpf_hdr *bh;
+	const uint8_t *p, *ip;
+	uint8_t *buf;
+	uint32_t a;
+	ssize_t n;
+	int found = -1, waited;
+
+	if ((buf = malloc(blen)) == NULL)
+		return (-1);
+	for (waited = 0; found != 0 && waited < ms; waited += 10) {
+		if (poll(&pfd, 1, 10) <= 0)
+			continue;
+		if ((n = read(fd, buf, blen)) <= 0)
+			break;
+		for (p = buf; found != 0 && p < buf + n;
+		    p += BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen)) {
+			bh = (const struct bpf_hdr *)(const void *)p;
+			ip = p + bh->bh_hdrlen + 4;	/* past DLT_NULL */
+			if (bh->bh_caplen < 4 + 28 || (ip[0] >> 4) != 4 ||
+			    ip[9] != IPPROTO_UDP || (ip[0] & 0x0f) != 5)
+				continue;
+			memcpy(&a, ip + 12, 4);
+			if (a != src)
+				continue;
+			memcpy(&a, ip + 16, 4);
+			if (a != dst || be16dec(ip + 22) != OV_PORT)
+				continue;
+			memcpy(hdr, ip, 28);
+			found = 0;
+		}
+	}
+	free(buf);
+	return (found);
+}
+
+/* net.inet.ip.ttl, the TTL ip_output() gives what the node sends. */
+static int
+ov_ip_ttl(void)
+{
+	size_t sz;
+	int ttl;
+
+	sz = sizeof(ttl);
+	if (sysctlbyname("net.inet.ip.ttl", &ttl, &sz, NULL, 0) < 0)
+		return (-1);
+	return (ttl);
+}
+
+/*
+ * A frame on ovl-7 to a mapped destination leaves as one datagram from
+ * local:4789 to the VTEP's port 4789: VXLAN (I flag, VNI 7) and the
+ * frame unchanged.  Its outer IPv4 header, read with bpf on lo0, has
+ * DF set, the host's default TTL, and no UDP checksum.
+ */
 static int
 test_ovl_send_encap(struct vpc_ctx *c)
 {
-	uint8_t f[VPC_MAXFRAME], r[VPC_MAXFRAME];
+	uint8_t f[VPC_MAXFRAME], r[VPC_MAXFRAME], h[28];
 	struct ng_vpc_stats s0, s1;
 	struct sockaddr_in from;
 	size_t len;
 	ssize_t n;
-	int fd;
+	u_int blen;
+	int bfd, fd, ttl;
 
 	if (ov_setup(c, 0) != 0)
 		return (1);
 	ASSERT_SYS(fd = ov_rx_open(OV_VTEP));
+	ASSERT_SYS(bfd = ov_bpf_open(&blen));
+	ASSERT_SYS(ttl = ov_ip_ttl());
 	ASSERT_OK(vpc_get_stats(c, &s0));
 	len = pp_ipv4(f, 100, ov_gw, ov_ovl, OV_HERE, OV_THERE);
 	ASSERT_OK(vpc_send(c, "o", f, len));
@@ -4363,18 +4475,29 @@ test_ovl_send_encap(struct vpc_ctx *c)
 	ASSERT_EQ(be32dec(r), 0x08000000);
 	ASSERT_EQ(be32dec(r + 4), OV_VNI << 8);
 	ASSERT_EQ(memcmp(r + 8, f, len), 0);
-	/* From the ksocket's own address and port 4789. */
-	ASSERT_EQ(from.sin_addr.s_addr, OV_KS);
+	/* From the generation's local and port 4789. */
+	ASSERT_EQ(from.sin_addr.s_addr, OV_LOCAL);
 	ASSERT_EQ(ntohs(from.sin_port), OV_PORT);
+	/* The outer headers as sent. */
+	ASSERT_OK(ov_bpf_outer(bfd, blen, OV_LOCAL, OV_VTEP, 1000, h));
+	printf("[ttl %d, off 0x%04x] ", h[8], be16dec(h + 6));
+	ASSERT_EQ(h[0], 0x45);
+	ASSERT_EQ(be16dec(h + 2), 28 + 8 + len);
+	ASSERT_EQ(be16dec(h + 6) & IP_DF, IP_DF);
+	ASSERT_EQ(be16dec(h + 6) & (IP_MF | IP_OFFMASK), 0);
+	ASSERT_EQ(h[8], ttl);
+	ASSERT_EQ(be16dec(h + 20), OV_PORT);
+	ASSERT_EQ(be16dec(h + 24), 8 + 8 + len);
+	ASSERT_EQ(be16dec(h + 26), 0);
 	ASSERT_NONE(c, 100);
 	ASSERT_OK(vpc_get_stats(c, &s1));
-	ASSERT_EQ(s1.ksock_tx_packets - s0.ksock_tx_packets, 1);
-	ASSERT_EQ(s1.ksock_tx_bytes - s0.ksock_tx_bytes, 8 + len);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 1);
+	ASSERT_EQ(s1.underlay_tx_bytes - s0.underlay_tx_bytes, 8 + len);
+	ASSERT_EQ(s1.tx_error - s0.tx_error, 0);
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_rx_packets)), 1);
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_rx_bytes)), len);
 	return (0);
 }
-#endif
 
 static int
 test_ovl_map_miss(struct vpc_ctx *c)
@@ -4398,7 +4521,6 @@ test_ovl_map_miss(struct vpc_ctx *c)
 	return (0);
 }
 
-#if 0	/* Task 4: the send path through ip_output */
 static int
 test_ovl_oversize(struct vpc_ctx *c)
 {
@@ -4429,7 +4551,110 @@ test_ovl_oversize(struct vpc_ctx *c)
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(map_miss)), 0);
 	return (0);
 }
-#endif
+
+/* VPC 7's second destination, unmapped by ov_setup(): mapped to vtep. */
+#define	OV_THERE2	IP4(10, 20, 2, 6)
+
+static int
+ov_map2(struct vpc_ctx *c, uint32_t vtep)
+{
+	struct ng_vpc_tx_begin_resp b;
+	struct ng_vpc_map mp;
+
+	ASSERT_OK(tx_begin(c, 0, 0, &b));
+	memset(&mp, 0, sizeof(mp));
+	mp.vpc_id = OV_VPC;
+	mp.dst = OV_THERE2;
+	mp.vtep = vtep;
+	ASSERT_OK(tx_maps(c, NGM_VPC_TX_ADDMAP, b.tx_id, &mp, 1));
+	ASSERT_OK(tx_commit(c, b.tx_id, b.active_generation, 0, NULL));
+	return (0);
+}
+
+/*
+ * A send the host refuses: VPC 7's OV_THERE2 is mapped to 192.0.2.99,
+ * which a reject route makes unreachable.  ip_output() fails
+ * (EHOSTUNREACH): tx_error, and nothing counted as sent.
+ */
+static int
+test_ovl_tx_error_unreachable(struct vpc_ctx *c)
+{
+	uint8_t f[VPC_MAXFRAME];
+	struct ng_vpc_stats s0, s1;
+	size_t len;
+
+	if (ov_setup(c, 0) != 0)
+		return (1);
+	ASSERT_OK(ov_map2(c, IP4(192, 0, 2, 99)));
+	ov_undo("route -q delete -host 192.0.2.99 > /dev/null 2>&1");
+	ASSERT_OK(ov_sh("route -q add -host 192.0.2.99 127.0.0.1 -reject"));
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	len = pp_ipv4(f, 100, ov_gw, ov_ovl, OV_HERE, OV_THERE2);
+	ASSERT_OK(vpc_send(c, "o", f, len));
+	ASSERT_NONE(c, 300);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.tx_error - s0.tx_error, 1);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 0);
+	ASSERT_EQ(s1.underlay_tx_bytes - s0.underlay_tx_bytes, 0);
+	ASSERT_EQ(s1.no_underlay - s0.no_underlay, 0);
+	ASSERT_EQ(s1.nomem - s0.nomem, 0);
+	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_rx_packets)), 1);
+	return (0);
+}
+
+/*
+ * DF: a datagram longer than its route's MTU is refused, never
+ * fragmented.  A full frame (inner IPv4 of the default inner MTU, 1390)
+ * is a 1440-byte datagram.  The route to a lo0 alias is the alias's own
+ * and refuses -mtu (EEXIST on add, EINVAL on change), so the VTEP,
+ * 198.18.0.10, lives on a cloned loopback whose MTU its route follows:
+ * 1420, then 1440.
+ */
+static int
+test_ovl_df_not_fragmented(struct vpc_ctx *c)
+{
+	uint8_t f[VPC_MAXFRAME], r[VPC_MAXFRAME];
+	struct ng_vpc_stats s0, s1;
+	struct sockaddr_in from;
+	char lo[IFNAMSIZ], *nl;
+	size_t len;
+	FILE *p;
+	int fd;
+
+	if (ov_setup(c, 0) != 0)
+		return (1);
+	ASSERT_OK(ov_map2(c, IP4(198, 18, 0, 10)));
+	ASSERT_EQ((p = popen("ifconfig lo create", "r")) != NULL, 1);
+	if (fgets(lo, sizeof(lo), p) == NULL)
+		lo[0] = '\0';
+	ASSERT_EQ(pclose(p), 0);
+	if ((nl = strchr(lo, '\n')) != NULL)
+		*nl = '\0';
+	ASSERT_EQ(strncmp(lo, "lo", 2), 0);
+	ov_undo("ifconfig %s destroy", lo);
+	ASSERT_OK(ov_sh("ifconfig %s inet 198.18.0.10/32 mtu 1420 up", lo));
+	ASSERT_SYS(fd = ov_rx_open(IP4(198, 18, 0, 10)));
+	len = pp_ipv4(f, 14 + 1390, ov_gw, ov_ovl, OV_HERE, OV_THERE2);
+
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_OK(vpc_send(c, "o", f, len));
+	ASSERT_NO_DGRAM(fd, 300);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.tx_error - s0.tx_error, 1);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 0);
+	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(oversize)), 0);
+
+	ASSERT_OK(ov_sh("ifconfig %s mtu 1440", lo));
+	ASSERT_OK(vpc_send(c, "o", f, len));
+	ASSERT_EQ(ov_rx_recv(fd, r, sizeof(r), 1000, &from), 8 + len);
+	ASSERT_EQ(memcmp(r + 8, f, len), 0);
+	ASSERT_NO_DGRAM(fd, 100);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.tx_error - s0.tx_error, 1);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 1);
+	ASSERT_EQ(s1.underlay_tx_bytes - s0.underlay_tx_bytes, 8 + len);
+	return (0);
+}
 
 /* The router's ARP on ovl-: any target answered with the gateway MAC. */
 static int
@@ -4876,6 +5101,80 @@ ov_ifname(const char *node, char *buf, size_t len)
 }
 
 /*
+ * The router's side of VPC 7 as a VNET jail: an eiface on hook of node
+ * at (a path ending in ':'; the vpc node's ovl-7, left unconnected by
+ * OV_NOO, or a node in between), with VPC 7's overlay MAC, moved into a
+ * new jail at OV_HERE/24.  ov_jail_down() takes it all down.  *jidp is
+ * the jail's id.
+ */
+static int
+ov_jail_up(struct vpc_ctx *c, const char *at, const char *hook, int *jidp)
+{
+	char cmd[128], line[64];
+	FILE *f;
+	int jid;
+
+	snprintf(ov.eif, sizeof(ov.eif), "%s_rx", c->node);
+	ASSERT_OK(ov_sh("ngctl mkpeer %s eiface %s ether", at, hook));
+	ASSERT_OK(ov_sh("ngctl name %s%s %s", at, hook, ov.eif));
+	ASSERT_OK(ov_ifname(ov.eif, ov.ifn, sizeof(ov.ifn)));
+	ASSERT_OK(ov_sh("ifconfig %s ether %02x:%02x:%02x:%02x:%02x:%02x",
+	    ov.ifn, ov_ovl[0], ov_ovl[1], ov_ovl[2], ov_ovl[3], ov_ovl[4],
+	    ov_ovl[5]));
+	snprintf(ov.jail, sizeof(ov.jail), "vpcrx%d", (int)getpid());
+	ASSERT_OK(ov_sh("jail -c name=%s path=/ vnet persist > /dev/null",
+	    ov.jail));
+	ASSERT_OK(ov_sh("ifconfig %s vnet %s", ov.ifn, ov.jail));
+	ASSERT_OK(ov_sh("jexec %s ifconfig %s inet 10.20.1.11/24 up",
+	    ov.jail, ov.ifn));
+	snprintf(cmd, sizeof(cmd), "jls -j %s jid", ov.jail);
+	ASSERT_EQ((f = popen(cmd, "r")) != NULL, 1);
+	jid = fgets(line, sizeof(line), f) != NULL ? atoi(line) : 0;
+	ASSERT_EQ(pclose(f), 0);
+	ASSERT_EQ(jid > 0, 1);
+	*jidp = jid;
+	return (0);
+}
+
+/*
+ * From the jail with id jid, one UDP datagram to dst:port, through FIB
+ * fib (SO_SETFIB), or the socket's default if fib is -1: 0 once sent,
+ * else -1.  Until ARP resolves, the jail's stack holds it.
+ */
+static int
+ov_jail_send(int jid, int fib, uint32_t dst, uint16_t port)
+{
+	struct sockaddr_in sin;
+	uint8_t p[32];
+	pid_t pid;
+	int fd, st;
+
+	if ((pid = fork()) < 0)
+		return (-1);
+	if (pid == 0) {
+		memset(p, 0x5a, sizeof(p));
+		if (jail_attach(jid) != 0 ||
+		    (fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
+			_exit(2);
+		if (fib >= 0 && setsockopt(fd, SOL_SOCKET, SO_SETFIB, &fib,
+		    sizeof(fib)) < 0)
+			_exit(3);
+		ov_sin(&sin, dst, port);
+		if (sendto(fd, p, sizeof(p), 0, (struct sockaddr *)&sin,
+		    sizeof(sin)) != (ssize_t)sizeof(p))
+			_exit(4);
+		_exit(0);
+	}
+	if (waitpid(pid, &st, 0) != pid)
+		return (-1);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		printf("[jail sender: status %#x] ", st);
+		return (-1);
+	}
+	return (0);
+}
+
+/*
  * In the jail with id jid, a UDP socket on addr:port.  It writes one
  * byte to wfd once bound, then, when 2 s pass with nothing more, the
  * number of datagrams it got (an int), and exits.
@@ -4934,33 +5233,15 @@ static int
 test_rx_inner_csum_verified(struct vpc_ctx *c)
 {
 	uint8_t in[VPC_MAXFRAME], d[VPC_MAXFRAME];
-	char cmd[128], line[64];
 	long long bad0, bad1;
 	size_t ilen, dlen;
 	int pfd[2], jid, got;
-	FILE *f;
 	char r;
 
 	if (ov_setup(c, OV_NOO) != 0)
 		return (1);
-	snprintf(ov.eif, sizeof(ov.eif), "%s_rx", c->node);
-	ASSERT_OK(ov_sh("ngctl mkpeer %s eiface ovl-7 ether", c->path));
-	ASSERT_OK(ov_sh("ngctl name %sovl-7 %s", c->path, ov.eif));
-	ASSERT_OK(ov_ifname(ov.eif, ov.ifn, sizeof(ov.ifn)));
-	ASSERT_OK(ov_sh("ifconfig %s ether %02x:%02x:%02x:%02x:%02x:%02x",
-	    ov.ifn, ov_ovl[0], ov_ovl[1], ov_ovl[2], ov_ovl[3], ov_ovl[4],
-	    ov_ovl[5]));
-	snprintf(ov.jail, sizeof(ov.jail), "vpcrx%d", (int)getpid());
-	ASSERT_OK(ov_sh("jail -c name=%s path=/ vnet persist > /dev/null",
-	    ov.jail));
-	ASSERT_OK(ov_sh("ifconfig %s vnet %s", ov.ifn, ov.jail));
-	ASSERT_OK(ov_sh("jexec %s ifconfig %s inet 10.20.1.11/24 up",
-	    ov.jail, ov.ifn));
-	snprintf(cmd, sizeof(cmd), "jls -j %s jid", ov.jail);
-	ASSERT_EQ((f = popen(cmd, "r")) != NULL, 1);
-	jid = fgets(line, sizeof(line), f) != NULL ? atoi(line) : 0;
-	ASSERT_EQ(pclose(f), 0);
-	ASSERT_EQ(jid > 0, 1);
+	if (ov_jail_up(c, c->path, "ovl-7", &jid) != 0)
+		return (1);
 
 	ASSERT_SYS(pipe(pfd));
 	(void)ov_fd(pfd[0]);
@@ -4988,12 +5269,196 @@ test_rx_inner_csum_verified(struct vpc_ctx *c)
 	return (0);
 }
 
-#if 0	/* Task 4: both paths, the send half needs ip_output */
+/*
+ * One datagram from the jail's router to OV_THERE:9, sent with sender
+ * (ov_jail_send()'s fib), reaches the VTEP receiver fd as VXLAN with
+ * the router's frame, and the host counts it sent, not refused.
+ */
+static int
+ov_jail_to_vtep(struct vpc_ctx *c, int jid, int fib, int fd)
+{
+	uint8_t r[VPC_MAXFRAME];
+	struct ng_vpc_stats s0, s1;
+	struct sockaddr_in from;
+	uint32_t a;
+	ssize_t n;
+
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_OK(ov_jail_send(jid, fib, OV_THERE, 9));
+	n = ov_rx_recv(fd, r, sizeof(r), 3000, &from);
+	ASSERT_EQ(n, 8 + 14 + 20 + 8 + 32);
+	ASSERT_EQ(be32dec(r + 4), OV_VNI << 8);
+	ASSERT_EQ(be16dec(r + 8 + 12), ETHERTYPE_IP);
+	memcpy(&a, r + 8 + 14 + 12, 4);
+	ASSERT_EQ(a, OV_HERE);
+	memcpy(&a, r + 8 + 14 + 16, 4);
+	ASSERT_EQ(a, OV_THERE);
+	ASSERT_NO_DGRAM(fd, 100);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.tx_error - s0.tx_error, 0);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 1);
+	return (0);
+}
+
+/*
+ * The send scrub sets FIB 0 (Ruling R1): the router sends through its
+ * FIB 1, and the frame reaches ng_vpc carrying FIB 1.  The host's FIB
+ * 1 rejects the VTEP, so a datagram that kept FIB 1 would be refused
+ * (tx_error).  net.fibs is raised to 2 if it is lower, on the host and
+ * in the jail (it only grows; it stays at 2).
+ */
+static int
+test_tx_scrub_fib(struct vpc_ctx *c)
+{
+	uint32_t fibs, two = 2;
+	size_t sz;
+	int fd, jid;
+
+	sz = sizeof(fibs);
+	ASSERT_SYS(sysctlbyname("net.fibs", &fibs, &sz, NULL, 0));
+	if (fibs < 2 &&
+	    sysctlbyname("net.fibs", NULL, NULL, &two, sizeof(two)) < 0) {
+		printf("[net.fibs %u and cannot be raised (%s); skipped] ",
+		    fibs, strerror(errno));
+		return (0);
+	}
+	if (ov_setup(c, OV_NOO) != 0)
+		return (1);
+	if (ov_jail_up(c, c->path, "ovl-7", &jid) != 0)
+		return (1);
+	ASSERT_OK(ov_sh("jexec %s sysctl net.fibs=2 > /dev/null", ov.jail));
+	ASSERT_OK(ov_sh("jexec %s route -q add -fib 1 -net 10.20.1.0/24 "
+	    "-iface %s", ov.jail, ov.ifn));
+	ASSERT_OK(ov_sh("jexec %s route -q add -fib 1 default 10.20.1.1",
+	    ov.jail));
+	ov_undo("route -q delete -fib 1 -host 198.18.0.9 > /dev/null 2>&1");
+	ASSERT_OK(ov_sh("route -q add -fib 1 -host 198.18.0.9 127.0.0.1 "
+	    "-reject"));
+	ASSERT_SYS(fd = ov_rx_open(OV_VTEP));
+	return (ov_jail_to_vtep(c, jid, 1, fd));
+}
+
+/* The PF mbuf tag's data, as sys/netpfil/pf/pf_mtag.h lays it out. */
+struct ov_pf_mtag {
+	void		*hdr;
+	uint16_t	qid;
+	uint32_t	qid_hash;
+	uint16_t	tag;
+	uint8_t		flags;
+	uint8_t		routed;
+	uint16_t	dnpipe;
+	uint32_t	dnflags;
+	uint16_t	if_index;
+	uint16_t	if_idxgen;
+	struct sockaddr_storage dst;
+};
+#define	OV_PACKET_TAG_PF	21	/* sys/mbuf.h */
+
+/*
+ * The ng_tag node at, between the router's eiface ("a") and ovl-7
+ * ("b"), both connected: frames pass both ways, and each one towards
+ * ovl-7 gets a PF tag (MTAG_ABI_COMPAT, PACKET_TAG_PF) naming PF tag
+ * id 1.
+ */
+static int
+ov_pf_tagger(struct vpc_ctx *c, const char *at)
+{
+	union {
+		struct ng_tag_hookin	in;
+		struct ng_tag_hookout	out;
+		uint8_t			b[sizeof(struct ng_tag_hookout) +
+					    sizeof(struct ov_pf_mtag)];
+	} u;
+	struct ov_pf_mtag pt;
+
+	memset(&u, 0, sizeof(u));
+	strlcpy(u.in.thisHook, "a", sizeof(u.in.thisHook));
+	strlcpy(u.in.ifNotMatch, "b", sizeof(u.in.ifNotMatch));
+	ASSERT_SYS(NgSendMsg(c->cs, at, NGM_TAG_COOKIE, NGM_TAG_SET_HOOKIN,
+	    &u.in, sizeof(u.in)));
+	memset(&u, 0, sizeof(u));
+	strlcpy(u.in.thisHook, "b", sizeof(u.in.thisHook));
+	strlcpy(u.in.ifNotMatch, "a", sizeof(u.in.ifNotMatch));
+	ASSERT_SYS(NgSendMsg(c->cs, at, NGM_TAG_COOKIE, NGM_TAG_SET_HOOKIN,
+	    &u.in, sizeof(u.in)));
+	memset(&u, 0, sizeof(u));
+	memset(&pt, 0, sizeof(pt));
+	pt.tag = 1;
+	strlcpy(u.out.thisHook, "b", sizeof(u.out.thisHook));
+	u.out.tag_cookie = 0;			/* MTAG_ABI_COMPAT */
+	u.out.tag_id = OV_PACKET_TAG_PF;
+	u.out.tag_len = sizeof(pt);
+	memcpy(u.out.tag_data, &pt, sizeof(pt));
+	ASSERT_SYS(NgSendMsg(c->cs, at, NGM_TAG_COOKIE, NGM_TAG_SET_HOOKOUT,
+	    &u.out, sizeof(u.out) + sizeof(pt)));
+	return (0);
+}
+
+/*
+ * The send scrub drops every mbuf tag, PF's among them.  The router's
+ * PF tags what leaves its eiface RTR, the host's PF blocks UDP out
+ * tagged RTR, and the datagram reaches the VTEP all the same.
+ *
+ * ng_eiface drops every tag of a frame it sends, so the router's own
+ * tag never reaches ng_vpc.  An ng_tag node between the eiface and
+ * ovl-7 puts it back: a PF tag with id 1, which is RTR in both VNETs
+ * (each PF's first tag name).  Without the scrub the host's PF would
+ * block the datagram and the node count it as tx_error.
+ *
+ * Only on a host whose PF is off with no rules, which is how it is
+ * left: rules flushed, PF disabled, and pf.ko unloaded if this case
+ * loaded it.  The jail's PF is flushed and disabled at the end, and
+ * goes with the jail in any case.
+ */
+static int
+test_tx_scrub_pf_tag(struct vpc_ctx *c)
+{
+	char at[NG_PATHSIZ], name[NG_NODESIZ];
+	int fd, jid;
+
+	if (ov_sh("kldstat -q -m pf") != 0) {
+		ov_undo("kldunload pf");
+		ASSERT_OK(ov_sh("kldload pf"));
+	}
+	if (ov_sh("pfctl -s info 2>/dev/null | grep -q 'Status: Disabled'")
+	    != 0 || ov_sh("[ -z \"$(pfctl -s rules 2>/dev/null)\" ]") != 0) {
+		printf("[the host's PF is on or has rules; skipped] ");
+		return (0);
+	}
+	if (ov_setup(c, OV_NOO) != 0)
+		return (1);
+	snprintf(name, sizeof(name), "%s_pft", c->node);
+	snprintf(at, sizeof(at), "%s:", name);
+	ASSERT_OK(ov_sh("ngctl mkpeer %s tag ovl-7 b", c->path));
+	ASSERT_OK(ov_sh("ngctl name %sovl-7 %s", c->path, name));
+	ov_node("%s", at);
+	if (ov_jail_up(c, at, "a", &jid) != 0)
+		return (1);
+	if (ov_pf_tagger(c, at) != 0)
+		return (1);
+	ASSERT_OK(ov_sh("jexec %s route -q add default 10.20.1.1", ov.jail));
+	ASSERT_OK(ov_sh("echo 'pass out on %s tag RTR' | "
+	    "jexec %s pfctl -q -f -", ov.ifn, ov.jail));
+	ASSERT_OK(ov_sh("jexec %s pfctl -q -e", ov.jail));
+	ov_undo("pfctl -q -d > /dev/null 2>&1; pfctl -q -F all > /dev/null "
+	    "2>&1");
+	ASSERT_OK(ov_sh("printf 'block drop out quick proto udp tagged RTR\\n"
+	    "pass all\\n' | pfctl -q -f -"));
+	ASSERT_OK(ov_sh("pfctl -q -e"));
+	ASSERT_SYS(fd = ov_rx_open(OV_VTEP));
+	if (ov_jail_to_vtep(c, jid, -1, fd) != 0)
+		return (1);
+	ASSERT_OK(ov_sh("jexec %s pfctl -q -d", ov.jail));
+	ASSERT_OK(ov_sh("jexec %s pfctl -q -F all > /dev/null 2>&1",
+	    ov.jail));
+	return (0);
+}
+
 /*
  * Both paths with the inner frame in a chain of three mbufs.  A socket
  * copies anything over a page into page-sized clusters
  * (m_uiotombuf()), so 8200 bytes sent into ovl-7, and an 8208-byte
- * datagram arriving at the ksocket, are three mbufs each.  VPC 7's
+ * datagram arriving at the underlay socket, are three mbufs each.  VPC 7's
  * inner_mtu is raised to let the frame through.
  */
 #define	OV_BIG	8200
@@ -5038,12 +5503,11 @@ test_chained_mbufs(struct vpc_ctx *c)
 	ASSERT_NO_DGRAM(fd, 100);
 	return (0);
 }
-#endif
 
-#if 0	/* Task 4: both paths between two nodes */
 /*
  * Two nodes, two "hosts" in one VM: A at OV_LOCAL, B at OV_PEER, each
- * with its own UDP ksocket, VPC 7 on both; a frame each way.
+ * with the underlay socket its commit binds, VPC 7 on both; a frame
+ * each way.
  */
 static int
 ov_host(struct vpc_ctx *c, uint32_t self, uint32_t other, uint32_t remote,
@@ -5071,8 +5535,7 @@ ov_host(struct vpc_ctx *c, uint32_t self, uint32_t other, uint32_t remote,
 	bd.inner_src = remote;
 	ASSERT_OK(tx_binds(c, NGM_VPC_TX_ADDBIND, b.tx_id, &bd, 1));
 	ASSERT_OK(tx_commit(c, b.tx_id, 0, 0, NULL));
-	return (ov_ksocket(c, c->path, NG_VPC_HOOK_KSOCK, "inet/dgram/udp",
-	    self, OV_PORT));
+	return (0);
 }
 
 static int
@@ -5116,7 +5579,6 @@ test_ovl_two_nodes(struct vpc_ctx *c)
 	ASSERT_NONE(c2, 50);
 	return (0);
 }
-#endif
 
 /*
  * ovl- hooks come and go, on a second node, without leaking
@@ -5745,22 +6207,20 @@ sv_setup(struct vpc_ctx *c)
  * not driven here: hook_gone needs a hook to die between Netgraph's
  * check and rcvdata's load and nomem an allocation failure, which the
  * test VM cannot cause; icmp_err an ICMP error (ul_icmp_err drives it);
- * and, until the send path is ported (Task 4), the counters only it
- * moves.  All of those must still read 0.
+ * and tx_error a send the host refuses (ovl_tx_error_unreachable and
+ * ovl_df_not_fragmented drive it).  All of those must still read 0.
  */
 static int
 test_stats_every_counter(struct vpc_ctx *c)
 {
 	static const int undriven[] = {
-		SV_S(hook_gone), SV_S(nomem), SV_S(icmp_err),
-		/* Task 4: the send path. */
-		SV_S(underlay_tx_packets), SV_S(underlay_tx_bytes),
-		SV_S(tx_error),
+		SV_S(hook_gone), SV_S(nomem), SV_S(icmp_err), SV_S(tx_error),
 	};
 	uint8_t f[VPC_MAXFRAME], in[VPC_MAXFRAME], d[VPC_MAXFRAME];
 	const uint32_t rtr = PP_GWIP;
 	struct ng_vpc_tx_begin_resp b, b2;
 	struct ng_vpc_limits lim;
+	struct sockaddr_in from;
 	struct sv sv;
 	char name[64];
 	size_t k, len, ilen, dlen;
@@ -5865,10 +6325,13 @@ test_stats_every_counter(struct vpc_ctx *c)
 	ASSERT_OK(vpc_send(c, "x", f, len));
 	SV_STEP("no vpc", { SV_S(unknown_vpc), 1 });
 
-	/*
-	 * The VPC: the router's ARP and the drops on ovl- (6.3, 6.4).  A
-	 * frame that leaves (underlay_tx_*) comes with Task 4.
-	 */
+	/* The VPC: send, the router's ARP and the drops on ovl- (6.3, 6.4). */
+	len = pp_ipv4(f, 100, ov_gw, ov_ovl, OV_HERE, OV_THERE);
+	ASSERT_OK(vpc_send(c, "o", f, len));
+	SV_STEP("encap", { SV_V(ovl_rx_packets), 1 },
+	    { SV_V(ovl_rx_bytes), len }, { SV_S(underlay_tx_packets), 1 },
+	    { SV_S(underlay_tx_bytes), 8 + len });
+	ASSERT_EQ(ov_rx_recv(fd, d, sizeof(d), 1000, &from), 8 + len);
 #define	SV_OVL_DROP(what, ctr, l) do {					\
 	ASSERT_OK(vpc_send(c, "o", f, (l)));				\
 	SV_STEP((what), { SV_V(ovl_rx_packets), 1 },			\
@@ -6975,7 +7438,7 @@ test_stats_concurrent_with_traffic(struct vpc_ctx *c)
 	return (0);
 }
 
-#if 0	/* Task 4: the send path through ip_output */
+#if 0	/* Task 5: the commit under load, through ip_output */
 /*
  * A commit lands while packets flow (spec G3, plan review focus 1):
  * GA_N destinations of VPC 7 are mapped to VTEP A, and each of
@@ -7317,13 +7780,11 @@ static const struct vpc_case vpc_cases[] = {
 	{ "disconnect_race",		test_disconnect_race },
 	{ "shutdown_peer_midtraffic",	test_shutdown_peer_midtraffic },
 	{ "hook_gone_window",		test_hook_gone_window },
-#if 0	/* Task 4: the send path through ip_output */
 	{ "ovl_send_encap",		test_ovl_send_encap },
-#endif
 	{ "ovl_map_miss",		test_ovl_map_miss },
-#if 0	/* Task 4: the send path through ip_output */
 	{ "ovl_oversize",		test_ovl_oversize },
-#endif
+	{ "ovl_tx_error_unreachable",	test_ovl_tx_error_unreachable },
+	{ "ovl_df_not_fragmented",	test_ovl_df_not_fragmented },
 	{ "ovl_arp_any",		test_ovl_arp_any },
 	{ "rx_ok",			test_rx_ok },
 	{ "rx_peer_unknown",		test_rx_peer_unknown },
@@ -7336,12 +7797,10 @@ static const struct vpc_case vpc_cases[] = {
 	{ "rx_own_addr_and_loopback",	test_rx_own_addr_and_loopback },
 	{ "rx_no_transit",		test_rx_no_transit },
 	{ "rx_inner_csum_verified",	test_rx_inner_csum_verified },
-#if 0	/* Task 4: both paths, the send half needs ip_output */
+	{ "tx_scrub_fib",		test_tx_scrub_fib },
+	{ "tx_scrub_pf_tag",		test_tx_scrub_pf_tag },
 	{ "chained_mbufs",		test_chained_mbufs },
-#endif
-#if 0	/* Task 4: both paths between two nodes */
 	{ "ovl_two_nodes",		test_ovl_two_nodes },
-#endif
 	{ "ovl_hooks_no_leak",		test_ovl_hooks_no_leak },
 	{ "ul_open_on_commit",		test_ul_open_on_commit },
 	{ "ul_unchanged_local_noop",	test_ul_unchanged_local_noop },
@@ -7360,7 +7819,7 @@ static const struct vpc_case vpc_cases[] = {
 	{ "reset_page_hold_flat",	test_reset_page_hold_flat },
 	{ "stats_concurrent_with_traffic",
 	    test_stats_concurrent_with_traffic },
-#if 0	/* Task 4: the send path through ip_output */
+#if 0	/* Task 5: the commit under load, through ip_output */
 	{ "gen_atomic_under_load",	test_gen_atomic_under_load },
 #endif
 	{ "tx_no_leak",			test_tx_no_leak },

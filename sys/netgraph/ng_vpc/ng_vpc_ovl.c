@@ -7,7 +7,10 @@
  *
  *   ovl-<vpc> in  from the VPC's overlay eiface: the router's ARP
  *                 answered back out ovl-<vpc>; IPv4 to a mapped remote
- *                 destination, for the underlay socket (ng_vpc_ul.c).
+ *                 destination scrubbed, encapsulated (VXLAN, outer
+ *                 IPv4/UDP from local:4789, DF) and sent by
+ *                 ip_output() while the node has its underlay socket
+ *                 (ng_vpc_ul.c).
  *   underlay in   a datagram at the underlay socket, through its UDP
  *                 tunnelling callback: the receive binding, in the
  *                 spec's order, then decapsulated, scrubbed and sent out
@@ -28,6 +31,7 @@
 
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
+#include <netinet/ip_var.h>
 #include <netinet/udp.h>
 
 /* What the receive path reads: VXLAN, Ethernet and the fixed IPv4. */
@@ -212,7 +216,7 @@ ovl_hook(priv_p priv, uint32_t vpc)
  * (broadcast, multicast, promiscuous, VLAN tag, timestamps); FIB 0.
  * M_PKTHDR and the flags that describe storage stay.  A send tag
  * (never on a received packet; it shares the rcvif slot) is released
- * first.  The send path sets its socket's FIB afterwards (Ruling R1).
+ * first.  Both paths use FIB 0, the host's (Ruling R1).
  */
 void
 ngvpc_mbuf_scrub(struct mbuf *m)
@@ -281,6 +285,52 @@ ovl_arp_reply(priv_p priv, const struct ngvpc_vpc *vpc, hook_p hook,
 	NGV_VCTR(vpc, ovl_tx_bytes, NGVPC_ARP_REPLY_LEN);
 }
 
+/*
+ * Send the inner frame m to vtep from local (spec section 6.3): scrub
+ * it, put VXLAN with vni and the outer IPv4/UDP headers in front, and
+ * hand it to ip_output() in the host's VNET.  DF is set, so a datagram
+ * too long for the route is refused (EMSGSIZE), never fragmented.  The
+ * route is looked up in FIB 0, which the scrub sets (Ruling R1), and
+ * the host's firewall sees the datagram with no tag or flag of the
+ * router's VNET.  Consumes m.
+ */
+static void
+ovl_send(priv_p priv, struct mbuf *m, uint32_t vni, uint32_t local,
+    uint32_t vtep)
+{
+	int error, plen;
+
+	ngvpc_mbuf_scrub(m);
+	plen = NGVPC_VXLAN_HDR_LEN + m->m_pkthdr.len;
+	if (plen > IP_MAXPACKET - NGVPC_OUTER_HDR_LEN) {
+		/* Never: the inner MTU check bounds the frame. */
+		NGV_CTR(priv, tx_error, 1);
+		m_freem(m);
+		return;
+	}
+	M_PREPEND(m, NGVPC_OUTER_HDR_LEN + NGVPC_VXLAN_HDR_LEN, M_NOWAIT);
+	if (m == NULL) {
+		NGV_CTR(priv, nomem, 1);
+		return;
+	}
+	ngvpc_vxlan_build(mtod(m, uint8_t *) + NGVPC_OUTER_HDR_LEN, vni);
+	CURVNET_SET(priv->node->nd_vnet);
+	error = ngvpc_outer_build(mtod(m, uint8_t *), NGVPC_OUTER_HDR_LEN,
+	    local, vtep, (uint16_t)plen, (uint8_t)V_ip_defttl);
+	KASSERT(error == 0, ("%s: outer header %d", __func__, error));
+	error = ip_output(m, NULL, NULL, 0, NULL, NULL);
+	CURVNET_RESTORE();
+	if (error != 0) {
+		if (error == ENOBUFS || error == ENOMEM)
+			NGV_CTR(priv, nomem, 1);
+		else
+			NGV_CTR(priv, tx_error, 1);
+		return;
+	}
+	NGV_CTR(priv, underlay_tx_packets, 1);
+	NGV_CTR(priv, underlay_tx_bytes, plen);
+}
+
 /* ---- Handlers ---------------------------------------------------- */
 
 /* ovl-<vpc> in: spec sections 6.3 (send) and 6.4 (the router's ARP). */
@@ -343,10 +393,16 @@ ngvpc_rx_ovl(priv_p priv, struct ng_vpc_hookpriv *hp, hook_p hook,
 		goto drop;
 	}
 	/*
-	 * Sending through the underlay socket is not built yet: a frame
-	 * that would leave is dropped as having no underlay.
+	 * Only while the node has its socket, and from the generation's
+	 * local: in a commit's window the socket may still be the one
+	 * bound to the old address, or none yet.
 	 */
-	NGV_CTR(priv, no_underlay, 1);
+	if (g->local == 0 || ngvpc_ul_get(priv) == NULL) {
+		NGV_CTR(priv, no_underlay, 1);
+		goto drop;
+	}
+	ovl_send(priv, m, vpc->cfg.vni, g->local, vtep);
+	return (0);
 drop:
 	NG_FREE_M(m);
 	return (0);

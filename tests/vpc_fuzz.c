@@ -23,7 +23,7 @@
  *   vpc_fuzz_lf   (make vpc_fuzz_lf) libFuzzer with ASan and UBSan; the
  *                 target comes from VPC_FUZZ_TARGET in the environment.
  *
- * Targets: port, arp_reply, eif, ovl, vxlan, inner.
+ * Targets: port, arp_reply, eif, ovl, vxlan, inner, outer.
  */
 
 #include <sys/param.h>
@@ -36,6 +36,7 @@
 #include <netgraph/ng_vpc/ng_vpc_frame.h>
 
 #include <err.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -293,6 +294,49 @@ fz_inner(const uint8_t *d, size_t n)
 	promise(s == get32(d + 26) && t == get32(d + 30), "inner: addrs");
 }
 
+/*
+ * outer: 2 bytes of buffer length (big-endian, taken modulo 64), 2 of
+ * payload length, 1 of TTL, then 4 of source and 4 of destination; the
+ * header is built into a heap buffer of exactly that length.
+ */
+static void
+fz_outer(const uint8_t *d, size_t n)
+{
+	uint8_t *hdr;
+	uint32_t src, dst;
+	uint16_t plen;
+	size_t hlen;
+	int ok, rc;
+
+	if (n < 13)
+		return;
+	hlen = be16dec(d) % 64;
+	plen = be16dec(d + 2);
+	src = get32(d + 5);
+	dst = get32(d + 9);
+	hdr = malloc(hlen != 0 ? hlen : 1);
+	if (hdr == NULL)
+		abort();
+	rc = ngvpc_outer_build(hdr, hlen, src, dst, plen, d[4]);
+	ok = hlen >= NGVPC_OUTER_HDR_LEN &&
+	    NGVPC_OUTER_HDR_LEN + (uint32_t)plen <= 0xffff;
+	promise(rc == (ok ? 0 : EINVAL), "outer: EINVAL iff short or long");
+	if (rc == 0) {
+		promise(hdr[0] == 0x45 && hdr[1] == 0 &&
+		    be16dec(hdr + 2) == NGVPC_OUTER_HDR_LEN + plen &&
+		    be16dec(hdr + 4) == 0 && be16dec(hdr + 6) == 0x4000 &&
+		    hdr[8] == d[4] && hdr[9] == 17 && be16dec(hdr + 10) == 0,
+		    "outer: IPv4 fields");
+		promise(get32(hdr + 12) == src && get32(hdr + 16) == dst,
+		    "outer: addresses");
+		promise(be16dec(hdr + 20) == NG_VPC_VXLAN_PORT &&
+		    be16dec(hdr + 22) == NG_VPC_VXLAN_PORT &&
+		    be16dec(hdr + 24) == 8 + plen && be16dec(hdr + 26) == 0,
+		    "outer: UDP fields");
+	}
+	free(hdr);
+}
+
 static const struct target {
 	const char	*name;
 	fuzz_fn		*fn;
@@ -303,6 +347,7 @@ static const struct target {
 	{ "ovl",	fz_ovl },
 	{ "vxlan",	fz_vxlan },
 	{ "inner",	fz_inner },
+	{ "outer",	fz_outer },
 };
 
 static const struct target *
@@ -331,7 +376,7 @@ LLVMFuzzerInitialize(int *argc __unused, char ***argv __unused)
 	name = getenv("VPC_FUZZ_TARGET");
 	if (name == NULL)
 		errx(2, "set VPC_FUZZ_TARGET to one of port, arp_reply, eif, "
-		    "ovl, vxlan, inner");
+		    "ovl, vxlan, inner, outer");
 	lf_target = find_target(name);
 	return (0);
 }
@@ -485,6 +530,19 @@ seed(const struct target *t, int k, uint8_t *buf)
 		}
 		return (n + s_ipv4(buf + n, S_GW, gw_ip, S_IP, 1, 2));
 	}
+	if (strcmp(t->name, "outer") == 0) {
+		static const uint8_t src[4] = { 198, 18, 0, 1 };
+		static const uint8_t dst[4] = { 198, 18, 0, 9 };
+
+		if (k != 0)
+			return (0);
+		be16enc(buf, NGVPC_OUTER_HDR_LEN);
+		be16enc(buf + 2, 100);
+		buf[4] = 64;
+		memcpy(buf + 5, src, 4);
+		memcpy(buf + 9, dst, 4);
+		return (13);
+	}
 	return (0);
 }
 
@@ -552,7 +610,8 @@ mutate_run(const struct target *t)
 			/* Interesting values for length and type fields. */
 			if (n > 1) {
 				static const uint16_t iv[] = { 0, 1, 4, 5,
-				    0x0f, 0x45, 0x4f, 0x0800, 0x0806, 0xffff };
+				    0x0f, 0x1b, 0x1c, 0x45, 0x4f, 0x0800, 0x0806,
+				    0xffe3, 0xffe4, 0xffff };
 				be16enc(buf + rnd_below((uint32_t)n - 1),
 				    iv[rnd_below(nitems(iv))]);
 			}

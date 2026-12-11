@@ -22,6 +22,7 @@
 #include <string.h>
 #endif
 #include <sys/endian.h>
+#include <sys/errno.h>
 #include <sys/socket.h>
 
 #include <netinet/in.h>
@@ -62,6 +63,7 @@ _Static_assert(IP_MINFRAME == NGVPC_INNER_HDR_MAX,
     "the inner check reads exactly the headers it is given");
 #define	IP_FRAGOFF	0x1fff
 #define	IP_PROTO_UDP	17
+#define	IP_OFF_DF	0x4000
 
 /* The reserved DHCP shape (spec section 6.2). */
 #define	DHCP_CLIENT	68
@@ -321,6 +323,33 @@ ngvpc_vxlan_build(uint8_t hdr8[8], uint32_t vni)
 	hdr8[2] = 0;
 	hdr8[3] = 0;
 	be32enc(hdr8 + 4, (vni & NG_VPC_VNI_MAX) << 8);
+}
+
+int
+ngvpc_outer_build(uint8_t *hdr, size_t hdrlen, uint32_t src, uint32_t dst,
+    uint16_t payload_len, uint8_t ttl)
+{
+	uint8_t *uh;
+
+	if (hdrlen < NGVPC_OUTER_HDR_LEN ||
+	    NGVPC_OUTER_HDR_LEN + (uint32_t)payload_len > 0xffff)
+		return (EINVAL);
+	hdr[0] = 0x45;				/* version 4, IHL 5 */
+	hdr[1] = 0;				/* TOS */
+	be16enc(hdr + 2, NGVPC_OUTER_HDR_LEN + payload_len);
+	be16enc(hdr + 4, 0);			/* id: ip_output() */
+	be16enc(hdr + 6, IP_OFF_DF);
+	hdr[8] = ttl;
+	hdr[9] = IP_PROTO_UDP;
+	be16enc(hdr + 10, 0);			/* checksum: ip_output() */
+	memcpy(hdr + 12, &src, 4);
+	memcpy(hdr + 16, &dst, 4);
+	uh = hdr + 20;
+	be16enc(uh, NG_VPC_VXLAN_PORT);
+	be16enc(uh + 2, NG_VPC_VXLAN_PORT);
+	be16enc(uh + 4, 8 + payload_len);
+	be16enc(uh + 6, 0);			/* no UDP checksum */
+	return (0);
 }
 
 enum ngvpc_verdict

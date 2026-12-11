@@ -4,7 +4,8 @@
  * Copyright (c) 2026 zombocoder <zombocoder@gmail.com>
  *
  * ng_vpc - pure frame code: port and VPC-side classifiers, the ARP
- * reply builder, VXLAN parse and build and inner IPv4 check.
+ * reply builder, VXLAN parse and build, inner IPv4 check and the outer
+ * IPv4/UDP header builder.
  *
  * Everything here works on one contiguous buffer and its length, reads
  * nothing it has not bounds-checked, allocates nothing and keeps no
@@ -27,6 +28,7 @@
 #define	NGVPC_ARP_FRAME_LEN	(NGVPC_ETHER_HDR_LEN + 28)	/* 42 */
 #define	NGVPC_ARP_REPLY_LEN	60		/* padded to the minimum */
 #define	NGVPC_VXLAN_HDR_LEN	8
+#define	NGVPC_OUTER_HDR_LEN	28		/* IPv4 (IHL 5) + UDP */
 
 /*
  * Verdicts come in two kinds.
@@ -195,6 +197,19 @@ enum ngvpc_verdict ngvpc_classify_vpcside(const uint8_t *f, size_t len,
 int	ngvpc_vxlan_parse(const uint8_t *f, size_t len, uint32_t *vni,
 	    size_t *inner_off);
 void	ngvpc_vxlan_build(uint8_t hdr8[8], uint32_t vni);
+
+/*
+ * The outer headers of a VXLAN datagram (spec section 6.3) into hdr:
+ * IPv4 (version 4, IHL 5, TOS 0, total length NGVPC_OUTER_HDR_LEN +
+ * payload_len, id 0, DF, ttl, protocol UDP, checksum 0, src, dst) and
+ * UDP (NG_VPC_VXLAN_PORT both ways, length 8 + payload_len, checksum
+ * 0).  payload_len is the UDP payload: VXLAN and the inner frame.  src
+ * and dst in network order.  ip_output() fills the IPv4 id and
+ * checksum.  0, or EINVAL if hdrlen < NGVPC_OUTER_HDR_LEN or the
+ * datagram would be longer than 65535.
+ */
+int	ngvpc_outer_build(uint8_t *hdr, size_t hdrlen, uint32_t src,
+	    uint32_t dst, uint16_t payload_len, uint8_t ttl);
 
 /*
  * An inner Ethernet frame (spec sections 6.1 and 6.3): Ethernet + IPv4
