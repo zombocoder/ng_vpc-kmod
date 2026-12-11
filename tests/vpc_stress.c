@@ -40,12 +40,14 @@
  * stress: secs (default 1800) of all of that at once, plus the reverse
  * flows (R into pol-1, pol-2, fab-3, fab-4), the guest's and the
  * router's ARP, the overlay both ways over the node's own underlay
- * socket, bound by the commit to local (198.18.0.1, an alias of lo0):
- * send to 1,000 mapped destinations through ip_output(), receive VXLAN
- * from the peer through the socket's tunnelling callback;
- * traffic into the churned endpoints through their hubs, a commit
- * every 100 ms (the 1,000 mappings flip VTEP, port 1 is set again,
- * port 200 is added or deleted), and a thread polling every stats and
+ * socket, bound by the commit to local (198.18.0.1 or 198.18.0.5,
+ * aliases of lo0): send to 1,000 mapped destinations through
+ * ip_output(), receive VXLAN from the peer through the socket's
+ * tunnelling callback; traffic into the churned endpoints through
+ * their hubs, a commit every 100 ms (the 1,000 mappings flip VTEP,
+ * port 1 is set again, port 200 is added or deleted; every 10th also
+ * moves local to the other address, so the socket is replaced about
+ * once a second under load), and a thread polling every stats and
  * config message every 10 ms, checking that no node counter goes
  * backwards.  At the end: each port's receive counters equal its
  * outcomes, up to what nomem can account for (exact when nomem is 0);
@@ -89,6 +91,7 @@
 #define	EP_SPARE	200		/* added and deleted by commits */
 #define	NMAPS		1000
 #define	LOCAL		IP4(198, 18, 0, 1)	/* stress: the socket's */
+#define	LOCAL_ALT	IP4(198, 18, 0, 5)	/* and where it moves */
 #define	PEER		IP4(198, 18, 0, 2)
 #define	VTEP_A		IP4(198, 18, 0, 9)
 #define	VTEP_B		IP4(198, 18, 0, 10)
@@ -245,6 +248,17 @@ del_port(struct vpc_ctx *c, uint64_t txid, uint32_t ep)
 	return (vpc_msg(c, NGM_VPC_TX_DELPORT, &q, sizeof(q)));
 }
 
+static int
+set_local(struct vpc_ctx *c, uint64_t txid, uint32_t addr)
+{
+	struct ng_vpc_tx_setlocal q;
+
+	memset(&q, 0, sizeof(q));
+	q.tx_id = txid;
+	q.local = addr;
+	return (vpc_msg(c, NGM_VPC_TX_SETLOCAL, &q, sizeof(q)));
+}
+
 /* All NMAPS mappings to vtep, in batches of 500. */
 static int
 set_maps(struct vpc_ctx *c, uint64_t txid, uint32_t vtep)
@@ -288,7 +302,6 @@ configure(struct vpc_ctx *c)
 						    sizeof(struct ng_vpc_bind)];
 	} sb;
 	struct ng_vpc_tx_setvpc sv;
-	struct ng_vpc_tx_setlocal sl;
 	uint64_t txid;
 	uint32_t ep;
 
@@ -304,10 +317,7 @@ configure(struct vpc_ctx *c)
 	if (vpc_msg(c, NGM_VPC_TX_SETVPC, &sv, sizeof(sv)) != 0)
 		return (-1);
 	/* stress only: the commit binds the underlay socket to it. */
-	memset(&sl, 0, sizeof(sl));
-	sl.tx_id = txid;
-	sl.local = stress ? LOCAL : 0;
-	if (vpc_msg(c, NGM_VPC_TX_SETLOCAL, &sl, sizeof(sl)) != 0)
+	if (set_local(c, txid, stress ? LOCAL : 0) != 0)
 		return (-1);
 	memset(&sp, 0, sizeof(sp));
 	sp.q.tx_id = txid;
@@ -746,10 +756,13 @@ struct stress_ctrs {
 	atomic_llong	rev_sent, rev_got, s_other;
 	atomic_llong	t_sent, t_got;
 	atomic_llong	ovl_sent, udp_sent, udp_got, ovl_got;
-	atomic_llong	commits, commit_err;
+	atomic_llong	commits, commit_err, moves;
 	atomic_llong	polls, poll_err, backwards;
 };
 static struct stress_ctrs sx;
+
+/* The node's local as of the last commit; the peer sends to it. */
+static _Atomic uint32_t cur_local = LOCAL;
 
 /* R into pol-1, pol-2, fab-3, fab-4 (out port-/eif- to S); ARP; ovl. */
 static void *
@@ -871,7 +884,22 @@ udp_bind(uint32_t addr, uint16_t port, int any)
 
 static int udp_fd[3] = { -1, -1, -1 };	/* VTEP A, VTEP B, PEER */
 
-/* The peer: VXLAN, VNI 7, from REMOTE to guest 1, to the socket. */
+/*
+ * The peer: VXLAN, VNI 7, from REMOTE to guest 1, to the socket at the
+ * node's current local.  It learns of a move only once the commit has
+ * returned, and the commit closed the old socket before that: what it
+ * sends in between goes to an address no socket holds any more (still
+ * an lo0 alias), and the host's UDP drops it (udps_noport) and answers
+ * with ICMP port unreachable, which reaches no one (the peer's socket
+ * is unconnected; the node's ICMP callback sees only errors about
+ * datagrams from local:4789).  None of that touches a node counter,
+ * and the checks ask only that some datagrams were decapsulated, never
+ * that all were, so these losses need no accounting.  Datagrams that
+ * reach the old socket after the new generation is published are the
+ * window the move exercises: judged by the generation loaded, they
+ * pass (the peer and the binding are unchanged; the outer destination
+ * is not checked).
+ */
 static void *
 udp_sender(void *arg __unused)
 {
@@ -883,12 +911,12 @@ udp_sender(void *arg __unused)
 	to.sin_len = sizeof(to);
 	to.sin_family = AF_INET;
 	to.sin_port = htons(NG_VPC_VXLAN_PORT);
-	to.sin_addr.s_addr = LOCAL;
 	memset(d, 0, 8);
 	d[0] = 0x08;
 	be32enc(d + 4, VNI << 8);
 	mk_ipv4(d + 8, 120, ovl_mac, gw_mac, REMOTE, ep_ip(1));
 	for (n = 0; !stop; n++) {
+		to.sin_addr.s_addr = atomic_load(&cur_local);
 		if (sendto(udp_fd[2], d, sizeof(d), 0,
 		    (struct sockaddr *)&to, sizeof(to)) == (ssize_t)sizeof(d))
 			atomic_fetch_add(&sx.udp_sent, 1);
@@ -919,27 +947,42 @@ udp_sink(void *arg __unused)
 	return (NULL);
 }
 
-/* A commit every 100 ms: mappings flip VTEP, port 1 again, port 200. */
+/*
+ * A commit every 100 ms: mappings flip VTEP, port 1 again, port 200;
+ * every 10th (about once a second) moves local between LOCAL and
+ * LOCAL_ALT, which replaces the underlay socket.
+ */
 static void *
 committer(void *arg)
 {
 	struct vpc_ctx *k = arg;
 	uint64_t txid, n;
-	int bad;
+	uint32_t local, next;
+	int bad, move;
 
+	local = LOCAL;
 	for (n = 0; !stop; n++) {
+		move = n % 10 == 9;
+		next = local == LOCAL ? LOCAL_ALT : LOCAL;
 		bad = tx_begin(k, &txid) != 0 ||
 		    set_maps(k, txid, (n & 1) ? VTEP_A : VTEP_B) != 0 ||
 		    set_port(k, txid, 1) != 0 ||
 		    ((n & 1) ? del_port(k, txid, EP_SPARE) :
 		    set_port(k, txid, EP_SPARE)) != 0 ||
+		    (move && set_local(k, txid, next) != 0) ||
 		    tx_commit(k, txid) != 0;
 		if (bad) {
 			atomic_fetch_add(&sx.commit_err, 1);
 			fprintf(stderr, "commit %ju: errno %d\n", (uintmax_t)n,
 			    errno);
-		} else
+		} else {
 			atomic_fetch_add(&sx.commits, 1);
+			if (move) {
+				local = next;
+				atomic_store(&cur_local, local);
+				atomic_fetch_add(&sx.moves, 1);
+			}
+		}
 		usleep(100000);
 	}
 	return (NULL);
@@ -1231,13 +1274,15 @@ main(int argc, char **argv)
 			sleep(left < 60 ? (unsigned)left : 60);
 			if (vpc_get_stats(&rc, &b.st) != 0)
 				printf("  stats: errno %d\n", errno);
-			printf("  +%3jus: commits %lld (err %lld), polls %lld "
+			printf("  +%3jus: commits %lld (err %lld, local moved "
+			    "%lld), polls %lld "
 			    "(err %lld, backwards %lld), churn cycles %lld "
 			    "(ops %lld, overtaken %lld, err %d); underlay tx "
 			    "%ju rx %ju, nomem %ju, hook_gone %ju\n",
 			    (uintmax_t)((now_ns() - t0) / 1000000000ULL),
 			    (long long)atomic_load(&sx.commits),
 			    (long long)atomic_load(&sx.commit_err),
+			    (long long)atomic_load(&sx.moves),
 			    (long long)atomic_load(&sx.polls),
 			    (long long)atomic_load(&sx.poll_err),
 			    (long long)atomic_load(&sx.backwards), ch.cycles,
@@ -1283,14 +1328,16 @@ main(int argc, char **argv)
 		/* nomem is node-wide; it bounds what the flows may lack. */
 		CHECK(gap_all >= 0 && gap_all <= nomem, "uncounted: %lld in, "
 		    "not out; nomem %lld", gap_all, nomem);
-		printf("stress: commits %lld (err %lld), polls %lld (err "
-		    "%lld, counters backwards %lld); reverse sent %lld got "
+		printf("stress: commits %lld (err %lld, local moved %lld), "
+		    "polls %lld (err %lld, counters backwards %lld); "
+		    "reverse sent %lld got "
 		    "%lld; churn hubs sent %lld got back %lld; overlay sent "
 		    "%lld, VTEPs got %lld; peer sent %lld, decapsulated %lld; "
 		    "underlay tx %ju rx %ju; binding_miss %ju, no_underlay "
 		    "%ju, tx_error %ju\n",
 		    (long long)atomic_load(&sx.commits),
 		    (long long)atomic_load(&sx.commit_err),
+		    (long long)atomic_load(&sx.moves),
 		    (long long)atomic_load(&sx.polls),
 		    (long long)atomic_load(&sx.poll_err),
 		    (long long)atomic_load(&sx.backwards),
@@ -1311,6 +1358,8 @@ main(int argc, char **argv)
 		    (uintmax_t)(b.st.tx_error - a.st.tx_error));
 		CHECK(atomic_load(&sx.commit_err) == 0, "commits failed");
 		CHECK(atomic_load(&sx.commits) >= secs * 5, "too few commits");
+		CHECK(atomic_load(&sx.moves) >= secs / 2, "local moved %lld "
+		    "times", (long long)atomic_load(&sx.moves));
 		CHECK(atomic_load(&sx.poll_err) == 0, "polls failed");
 		CHECK(atomic_load(&sx.backwards) == 0, "a counter went back");
 		CHECK(atomic_load(&sx.ovl_got) > 0 &&
@@ -1318,7 +1367,11 @@ main(int argc, char **argv)
 		    atomic_load(&sx.rev_got) > 0, "a direction never worked");
 		CHECK(b.st.binding_miss == a.st.binding_miss,
 		    "binding_miss moved");
-		/* The socket is bound throughout, both VTEPs listen. */
+		/*
+		 * The socket is bound throughout, local moving or not (the
+		 * new one is bound before the generation naming it is
+		 * published, the old one closed after); both VTEPs listen.
+		 */
 		CHECK(b.st.no_underlay == a.st.no_underlay,
 		    "no_underlay moved");
 		CHECK(b.st.tx_error == a.st.tx_error, "tx_error moved");
