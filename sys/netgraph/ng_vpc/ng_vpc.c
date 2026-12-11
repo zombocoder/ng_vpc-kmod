@@ -715,7 +715,8 @@ ng_vpc_shutdown(node_p node)
 	    ("%s: node shutdown inside the net epoch", __func__));
 	/*
 	 * The underlay socket first: its callbacks take priv, so it is
-	 * unregistered and closed, after the net epoch, before priv goes.
+	 * closed, and every callback it could still run waited out
+	 * (ng_vpc_ul.c), before priv goes.
 	 */
 	ngvpc_ul_close(priv);
 	NG_NODE_SET_PRIVATE(node, NULL);

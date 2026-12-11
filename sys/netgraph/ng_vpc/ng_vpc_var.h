@@ -265,10 +265,10 @@ struct ngvpc_gen {
  * bound to the active generation's local:NG_VPC_VXLAN_PORT, or none
  * while local is 0.  ul_so is published with a release store and read
  * by packets with an acquire load inside the net epoch
- * (ngvpc_ul_get()); a socket it no longer names is closed only after
- * the net epoch has passed.  ul_addr is the address ul_so is bound to,
- * written and read under ctl only: it equals the active generation's
- * local whenever ctl is free.
+ * (ngvpc_ul_get()); a socket it no longer names is closed between two
+ * waits for the net epoch (ng_vpc_ul.c).  ul_addr is the address ul_so
+ * is bound to, written and read under ctl only: it equals the active
+ * generation's local whenever ctl is free.
  */
 struct ng_vpc_priv {
 	node_p		node;
@@ -415,9 +415,9 @@ void	ngvpc_ovl_fini(priv_p priv);
  *   ngvpc_ul_prepare: a new socket in the node's VNET, its tunnelling
  *                     callbacks registered, bound to addr:4789; *sop is
  *                     NULL for addr 0.  Nothing is published.
- *   ngvpc_ul_publish: make so (bound to addr) the node's socket, then,
- *                     once the net epoch has passed, unregister and
- *                     close the one it replaces.
+ *   ngvpc_ul_publish: make so (bound to addr) the node's socket, then
+ *                     close the one it replaces; on return no packet
+ *                     and no callback can still use that one.
  *   ngvpc_ul_abort:   close a prepared socket that was never published.
  *   ngvpc_ul_close:   ngvpc_ul_publish(priv, NULL, 0).
  * Data side, inside the net epoch:

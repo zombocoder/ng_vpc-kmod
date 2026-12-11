@@ -1153,11 +1153,12 @@ tx_commit(priv_p priv, struct ng_mesg *msg, struct ng_mesg **rp)
 	atomic_store_rel_ptr((volatile uintptr_t *)&priv->active,
 	    (uintptr_t)g);
 	/*
-	 * Then g's socket, and the old one closes once the epoch has
-	 * passed.  A packet that sees g may still load the old socket in
-	 * between, or none: the new one is already bound to g's local, so
-	 * the address g names is held throughout, and a packet that finds
-	 * no socket drops (no_underlay).
+	 * Then g's socket, and the old one closes once no packet or
+	 * callback can use it (ng_vpc_ul.c).  A packet that sees g may
+	 * still load the old socket in between, or none: the new one is
+	 * already bound to g's local, so the address g names is held
+	 * throughout, and a packet that finds no socket drops
+	 * (no_underlay).
 	 */
 	if (ul)
 		ngvpc_ul_publish(priv, so, g->local);

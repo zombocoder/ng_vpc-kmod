@@ -12,12 +12,21 @@
  * changes local prepares the new socket first (created, callbacks
  * registered, bound), so a socket that cannot be bound fails the commit
  * with nothing changed; then publishes the generation, then the socket;
- * then, once the net epoch has passed, unregisters and closes the old
- * one.  A packet that loads the socket inside the epoch may use it
- * until the epoch ends.  The callbacks run inside the epoch udp_input()
- * runs in, with the socket's pcb referenced (udp_append()), so the
- * epoch wait also bounds every call that could still reach priv: priv
- * outlives the socket, which shutdown closes the same way first.
+ * then closes the old one (ul_destroy()).  Shutdown closes the socket
+ * the same way before priv goes.
+ *
+ * Closing takes two waits for the net epoch (spec section 4.4, Ruling
+ * R3).  The first bounds the packets that loaded the socket from priv
+ * (the send side).  It does not stop receives: the pcb stays in the
+ * lookup hash until soclose(), so datagrams keep reaching udp_append()
+ * after it.  The callbacks are never cleared before the close:
+ * udp_append() checks u_tun_func under the pcb's read lock but reads
+ * and calls u_tun_func and u_tun_ctx after dropping it, so clearing
+ * them could make it call NULL, or the callback with a NULL context.
+ * soclose() takes the pcb out of the hash under its write lock
+ * (in_pcbfree()); a callback already past the lookup runs inside the
+ * epoch with the pcb referenced, so the second wait bounds every call
+ * that could still reach priv, or this module's text.
  */
 
 #include <netgraph/ng_vpc/ng_vpc_var.h>
@@ -69,8 +78,7 @@ ngvpc_ul_prepare(priv_p priv, uint32_t addr, struct socket **sop)
 		error = sobind(so, (struct sockaddr *)&sin, td);
 	}
 	if (error != 0) {
-		/* Never bound or never published: nothing can be in it. */
-		(void)udp_set_kernel_tunneling(so, NULL, NULL, NULL);
+		/* Never bound, so never in the hash: no callback can run. */
 		(void)soclose(so);
 		goto out;
 	}
@@ -80,27 +88,27 @@ out:
 	return (error);
 }
 
-/* Unregister and close a socket no packet can reach any more. */
+/*
+ * Close a socket priv no longer names (or never named): wait out the
+ * packets that loaded it, close it with its callbacks still set, then
+ * wait out the callbacks that found its pcb before the close took it
+ * out of the hash.  On return nothing can call into priv through it.
+ */
 static void
 ul_destroy(struct socket *so)
 {
 
+	NET_EPOCH_WAIT();
 	CURVNET_SET(so->so_vnet);
-	/*
-	 * soclose() takes the pcb out of the lookup hash but does not
-	 * clear the callbacks; clear them first, so nothing after this
-	 * can call into the node.
-	 */
-	(void)udp_set_kernel_tunneling(so, NULL, NULL, NULL);
 	(void)soclose(so);
 	CURVNET_RESTORE();
+	NET_EPOCH_WAIT();
 }
 
 /*
  * Control: publish so, bound to addr (NULL and 0 for none), as the
- * node's socket.  The socket it replaces is closed after the net epoch
- * has passed: every packet and every callback that could still hold it
- * started inside the epoch.
+ * node's socket.  The socket it replaces is closed by ul_destroy(),
+ * which returns once no packet and no callback can still use it.
  */
 void
 ngvpc_ul_publish(priv_p priv, struct socket *so, uint32_t addr)
@@ -115,16 +123,14 @@ ngvpc_ul_publish(priv_p priv, struct socket *so, uint32_t addr)
 	atomic_store_rel_ptr((volatile uintptr_t *)&priv->ul_so,
 	    (uintptr_t)so);
 	priv->ul_addr = addr;
-	if (old == NULL)
-		return;
-	NET_EPOCH_WAIT();
-	ul_destroy(old);
+	if (old != NULL)
+		ul_destroy(old);
 }
 
 /*
  * Control: close a socket ngvpc_ul_prepare() made that was never
- * published.  Its callbacks may have run (it was bound), but only
- * inside the epoch, so the same wait applies.
+ * published.  It was bound, so its callbacks may be running: the same
+ * close as for a published one.
  */
 void
 ngvpc_ul_abort(struct socket *so)
@@ -132,10 +138,8 @@ ngvpc_ul_abort(struct socket *so)
 
 	KASSERT(!in_epoch(net_epoch_preempt),
 	    ("%s: inside the net epoch", __func__));
-	if (so == NULL)
-		return;
-	NET_EPOCH_WAIT();
-	ul_destroy(so);
+	if (so != NULL)
+		ul_destroy(so);
 }
 
 /* Control and shutdown: no socket any more. */
@@ -184,9 +188,10 @@ ngvpc_ul_input(struct mbuf *m, int off, struct inpcb *inp __unused,
  * message only, not the socket's context, and the pcb that led to it
  * is unlocked and unreferenced by then.  So it looks the pcb up again,
  * as udp_common_ctlinput() did, and reads the context under the pcb's
- * read lock, only if the pcb's callback is still this one: clearing it
- * (ul_destroy()) takes the pcb's write lock, and priv lives until that
- * is done, so priv is alive while the lock is held.
+ * read lock, if the pcb is one of ours.  A pcb the lookup returns
+ * locked is not yet freed: soclose() unhashes it under the write lock,
+ * and this runs inside the epoch, which ul_destroy() waits out before
+ * priv can go.
  */
 void
 ngvpc_ul_icmp(udp_tun_icmp_param_t p)

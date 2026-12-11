@@ -5127,6 +5127,83 @@ test_ul_close_on_shutdown(struct vpc_ctx *c)
 	return (0);
 }
 
+/* The flood for ul_close_under_rx: datagrams to both locals until stop. */
+struct ul_flood {
+	int		fd;
+	atomic_int	stop;
+	unsigned long	sent;
+};
+
+static void *
+ul_flooder(void *arg)
+{
+	struct ul_flood *f = arg;
+	struct sockaddr_in to[2];
+	uint8_t d[64];
+	unsigned long i;
+
+	memset(d, 0x5a, sizeof(d));
+	ov_sin(&to[0], OV_LOCAL, OV_PORT);
+	ov_sin(&to[1], OV_LOCAL2, OV_PORT);
+	for (i = 0; atomic_load(&f->stop) == 0; i++)
+		if (sendto(f->fd, d, sizeof(d), 0,
+		    (struct sockaddr *)&to[i & 1], sizeof(to[0])) > 0)
+			f->sent++;
+	return (NULL);
+}
+
+/*
+ * Close and rebind under receive load (the regression for review
+ * finding C1, Ruling R3): a thread floods both locals' 4789 while the
+ * control thread moves local between OV_LOCAL, OV_LOCAL2 and 0, each
+ * move closing a socket datagrams are reaching, then shuts the node
+ * down with the flood still running.  The debug kernel must survive it
+ * (the run's dmesg check covers WITNESS and panics), and both ports
+ * are free after.
+ */
+static int
+test_ul_close_under_rx(struct vpc_ctx *c)
+{
+	static const uint32_t locals[] = { OV_LOCAL, OV_LOCAL2, 0 };
+	struct ng_vpc_stats s0, s1;
+	struct sockaddr_in sin;
+	struct ul_flood f;
+	pthread_t t;
+	int i, on = 1, rc;
+
+	ASSERT_OK(ov_net_up());
+	memset(&f, 0, sizeof(f));
+	ASSERT_SYS(f.fd = ov_fd(socket(AF_INET, SOCK_DGRAM, 0)));
+	ov_sin(&sin, OV_PEER, 0);
+	ASSERT_SYS(setsockopt(f.fd, IPPROTO_IP, IP_BINDANY, &on,
+	    sizeof(on)));
+	ASSERT_SYS(bind(f.fd, (struct sockaddr *)&sin, sizeof(sin)));
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_OK(pthread_create(&t, NULL, ul_flooder, &f));
+	rc = 0;
+	for (i = 0; i < 300 && rc == 0; i++)
+		rc = ul_commit_local(c, locals[i % nitems(locals)]);
+	if (rc == 0)
+		rc = vpc_get_stats(c, &s1);
+	if (rc == 0)
+		rc = ul_commit_local(c, OV_LOCAL);
+	/* The node goes with its socket still receiving. */
+	if (rc == 0) {
+		vpc_teardown(c);
+		/* The shutdown message is queued: let it run under load. */
+		usleep(200000);
+	}
+	atomic_store(&f.stop, 1);
+	(void)pthread_join(t, NULL);
+	ASSERT_OK(rc);
+	printf("    %lu datagrams sent, %ju received\n", f.sent,
+	    (uintmax_t)(s1.underlay_rx_packets - s0.underlay_rx_packets));
+	ASSERT_EQ(s1.underlay_rx_packets > s0.underlay_rx_packets, 1);
+	ASSERT_EQ(ul_bind_wait(OV_LOCAL, 0), 0);
+	ASSERT_EQ(ul_bind_wait(OV_LOCAL2, 0), 0);
+	return (0);
+}
+
 /* A datagram at the socket: one packet, its UDP payload in bytes. */
 static int
 test_ul_counts_rx(struct vpc_ctx *c)
@@ -7011,6 +7088,7 @@ static const struct vpc_case vpc_cases[] = {
 	{ "ul_close_on_zero",		test_ul_close_on_zero },
 	{ "ul_close_on_shutdown",	test_ul_close_on_shutdown },
 	{ "ul_counts_rx",		test_ul_counts_rx },
+	{ "ul_close_under_rx",		test_ul_close_under_rx },
 	{ "ul_icmp_err",		test_ul_icmp_err },
 	{ "stats_every_counter",	test_stats_every_counter },
 	{ "stats_paged_ceiling",	test_stats_paged_ceiling },
