@@ -26,7 +26,9 @@
 #include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
+#include <netinet/udp_var.h>
 #include <net/bpf.h>
+#include <net/netisr.h>
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <arpa/inet.h>
@@ -3920,9 +3922,6 @@ test_hook_gone_window(struct vpc_ctx *c)
  * ov_cleanup() after the case, whether it passed or not.  No socket
  * hook is removed while anything sends on it (observed once to panic;
  * see disconnect_race).
- *
- * gen_atomic_under_load waits under #if 0 for its port to the underlay
- * socket (Task 5 of the v0.2.0 plan).
  */
 #define	OV_VPC		7
 #define	OV_VNI		7
@@ -5909,6 +5908,422 @@ test_ul_close_under_rx(struct vpc_ctx *c)
 	return (0);
 }
 
+/*
+ * Load on both paths at once, for ul_rebind_under_load and
+ * ul_shutdown_under_load:
+ *
+ *   receive  UL_RX_THREADS threads send VXLAN from OV_PEER to port 4789
+ *            of whichever local is current (l->local).  VNI 8, bound
+ *            behind OV_PEER: decapsulated and sent out ovl-8 into a
+ *            sink hub, so the receive path never counts nomem.
+ *   send     UL_TX_THREADS threads send frames to OV_THERE2 into ovl-7,
+ *            through a tee: the node can go while they send without a
+ *            socket hook going (disconnect_race).  OV_THERE2 is mapped
+ *            to UL_VTEP, which a blackhole route sends nowhere:
+ *            ip_output() succeeds, and nothing the node sends enters
+ *            the loopback's netisr queue.
+ *
+ * Loopback delivers through the IP netisr queue, and if_simloop()
+ * ignores a full queue: a datagram sendto() took may be dropped there,
+ * counted only in the queue's drops (net.isr.work).  While the load
+ * runs, net.inet.udp.blackhole and blackhole_local are set, so a
+ * datagram to a closed local draws no ICMP error, and the receive
+ * side's datagrams are all the queue carries.
+ */
+#define	UL_RX_THREADS	4
+#define	UL_TX_THREADS	2
+#define	UL_FLIPS	200
+#define	UL_DWELL_US	5000		/* between flips, under load */
+#define	UL_VTEP		IP4(192, 0, 2, 98)
+
+struct ul_load {
+	struct vpc_ctx	*c;
+	_Atomic uint32_t local;		/* where the receive side sends */
+	atomic_int	stop;
+	atomic_int	errs;		/* a sender could not start */
+	atomic_llong	rx_sent;	/* datagrams the stack took */
+	atomic_llong	tx_sent;	/* frames ovl-7 took */
+	uint8_t		d[VPC_MAXFRAME];
+	size_t		dlen;
+	uint8_t		f[VPC_MAXFRAME];
+	size_t		flen;
+	pthread_t	t[UL_RX_THREADS + UL_TX_THREADS];
+	int		nt;
+};
+
+static void *
+ul_rx_sender(void *arg)
+{
+	struct ul_load *l = arg;
+	struct sockaddr_in sin;
+	unsigned long n;
+	int fd;
+
+	if ((fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
+		atomic_fetch_add(&l->errs, 1);
+		return (NULL);
+	}
+	ov_sin(&sin, OV_PEER, 0);
+	if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+		atomic_fetch_add(&l->errs, 1);
+		close(fd);
+		return (NULL);
+	}
+	for (n = 1; atomic_load(&l->stop) == 0; n++) {
+		ov_sin(&sin, atomic_load(&l->local), OV_PORT);
+		if (sendto(fd, l->d, l->dlen, 0, (struct sockaddr *)&sin,
+		    sizeof(sin)) == (ssize_t)l->dlen)
+			atomic_fetch_add(&l->rx_sent, 1);
+		if (n % 16 == 0)	/* leave the control thread some CPU */
+			usleep(100);
+	}
+	close(fd);
+	return (NULL);
+}
+
+static void *
+ul_tx_sender(void *arg)
+{
+	struct ul_load *l = arg;
+
+	unsigned long n;
+
+	for (n = 1; atomic_load(&l->stop) == 0; n++) {
+		if (vpc_send(l->c, "t", l->f, l->flen) == 0)
+			atomic_fetch_add(&l->tx_sent, 1);
+		if (n % 16 == 0)
+			usleep(100);
+	}
+	return (NULL);
+}
+
+/* Set the int sysctl name to v at once, and back after the case. */
+static int
+ul_sysctl_set(const char *name, int v)
+{
+	size_t sz = sizeof(int);
+	int old;
+
+	if (sysctlbyname(name, &old, &sz, &v, sizeof(v)) < 0)
+		return (-1);
+	ov_undo("sysctl %s=%d > /dev/null", name, old);
+	return (0);
+}
+
+/*
+ * The node, the hub, the tee, the blackhole route and the UDP
+ * blackhole; no traffic yet.
+ */
+static int
+ul_load_setup(struct vpc_ctx *c, struct ul_load *l)
+{
+	uint8_t in[VPC_MAXFRAME];
+	size_t ilen;
+
+	memset(l, 0, sizeof(*l));
+	l->c = c;
+	if (ov_setup(c, OV_NOO | OV_VPC8 | OV_BIND8) != 0)
+		return (1);
+	ASSERT_OK(ov_map2(c, UL_VTEP));
+	ov_undo("route -q delete -host 192.0.2.98 > /dev/null 2>&1");
+	ASSERT_OK(ov_sh("route -q add -host 192.0.2.98 127.0.0.1 "
+	    "-blackhole"));
+	ASSERT_OK(ul_sysctl_set("net.inet.udp.blackhole", 1));
+	ASSERT_OK(ul_sysctl_set("net.inet.udp.blackhole_local", 1));
+	ASSERT_OK(vpc_unhook(c, "o8"));
+	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "mkpeer { type=\"hub\" "
+	    "ourhook=\"ovl-8\" peerhook=\"v\" }"));
+	ASSERT_SYS(NgSendAsciiMsg(c->cs, ".:", "mkpeer { type=\"tee\" "
+	    "ourhook=\"t\" peerhook=\"left\" }"));
+	ASSERT_OK(dr_connect(c, "t", "ovl-7"));
+	ilen = ov_rx_inner(in, 120, OV_THERE);
+	l->dlen = ov_vxlan(l->d, 0x08, 8, in, ilen);
+	l->flen = pp_ipv4(l->f, 100, ov_gw, ov_ovl, OV_HERE, OV_THERE2);
+	atomic_store(&l->local, OV_LOCAL);
+	return (0);
+}
+
+static int
+ul_load_go(struct ul_load *l)
+{
+	int i;
+
+	for (i = 0; i < UL_RX_THREADS + UL_TX_THREADS; i++) {
+		if (pthread_create(&l->t[l->nt], NULL, i < UL_RX_THREADS ?
+		    ul_rx_sender : ul_tx_sender, l) != 0)
+			return (-1);
+		l->nt++;
+	}
+	return (0);
+}
+
+static void
+ul_load_stop(struct ul_load *l)
+{
+	int i;
+
+	atomic_store(&l->stop, 1);
+	for (i = 0; i < l->nt; i++)
+		(void)pthread_join(l->t[i], NULL);
+	l->nt = 0;
+}
+
+/* The stack's count of UDP datagrams to a port no socket holds. */
+static int
+ul_noport(uint64_t *v)
+{
+	struct udpstat us;
+	size_t sz = sizeof(us);
+
+	if (sysctlbyname("net.inet.udp.stats", &us, &sz, NULL, 0) < 0)
+		return (-1);
+	*v = us.udps_noport;
+	return (0);
+}
+
+/* The drops of the IP netisr queue, over every workstream. */
+static int
+ul_isr_drops(uint64_t *v)
+{
+	struct sysctl_netisr_work *w;
+	size_t sz, i;
+
+	if (sysctlbyname("net.isr.work", NULL, &sz, NULL, 0) < 0)
+		return (-1);
+	sz += 16 * sizeof(*w);
+	if ((w = malloc(sz)) == NULL)
+		return (-1);
+	if (sysctlbyname("net.isr.work", w, &sz, NULL, 0) < 0 ||
+	    sz % sizeof(*w) != 0 || w[0].snw_version != sizeof(*w)) {
+		free(w);
+		return (-1);
+	}
+	for (*v = 0, i = 0; i < sz / sizeof(*w); i++)
+		if (w[i].snw_proto == NETISR_IP)
+			*v += w[i].snw_qdrops;
+	free(w);
+	return (0);
+}
+
+/* What the receive side's datagrams can end in, outside the node. */
+struct ul_host {
+	uint64_t	noport;
+	uint64_t	qdrops;
+};
+
+static int
+ul_host_ctrs(struct ul_host *h)
+{
+
+	return (ul_noport(&h->noport) != 0 || ul_isr_drops(&h->qdrops) != 0 ?
+	    -1 : 0);
+}
+
+/*
+ * The node's stats and the host's counters once none of
+ * underlay_rx_packets, noport and the queue's drops has moved for
+ * 200 ms (the netisr queue drained), within 5 s.
+ */
+static int
+ul_settled(struct vpc_ctx *c, struct ng_vpc_stats *s, struct ul_host *h)
+{
+	struct ng_vpc_stats t;
+	struct ul_host k;
+	int i;
+
+	if (vpc_get_stats(c, s) != 0 || ul_host_ctrs(h) != 0)
+		return (-1);
+	for (i = 0; i < 25; i++) {
+		usleep(200000);
+		if (vpc_get_stats(c, &t) != 0 || ul_host_ctrs(&k) != 0)
+			return (-1);
+		if (t.underlay_rx_packets == s->underlay_rx_packets &&
+		    k.noport == h->noport && k.qdrops == h->qdrops) {
+			*s = t;
+			return (0);
+		}
+		*s = t;
+		*h = k;
+	}
+	return (-1);
+}
+
+/*
+ * Rebind under load on both paths (spec section 4.4): with the load
+ * above running, the control thread moves local between OV_LOCAL and
+ * OV_LOCAL2 UL_FLIPS times, UL_DWELL_US apart; the receive side
+ * follows each move once its commit returned.  The debug kernel must
+ * survive it (the run's dmesg check covers WITNESS and panics), and
+ * nothing goes uncounted:
+ *
+ *   receive  every datagram sendto() took either reached the node's
+ *            socket (underlay_rx_packets), or found no socket on its
+ *            address (the stack's udps_noport, from the
+ *            net.inet.udp.stats sysctl): sent while its local was
+ *            being, or had been, closed; or was dropped by the full
+ *            netisr queue before IP saw it (see above).
+ *   send     ovl_rx_packets = underlay_tx_packets + nomem + tx_error +
+ *            no_underlay + map_miss.
+ *
+ * ul_close_under_rx covers moves to local 0 under receive load; this
+ * adds the send side and the two identities.
+ */
+static int
+test_ul_rebind_under_load(struct vpc_ctx *c)
+{
+	struct ng_vpc_stats s0, s1;
+	struct ul_host h0, h1;
+	struct ul_load *l;
+	long long rx, nop, qd, ovl, utx, nomem, txe, nou, miss, ovl0, miss0;
+	double t0;
+	uint32_t addr;
+	int i, rc;
+
+	if ((l = malloc(sizeof(*l))) == NULL)
+		return (1);
+	rc = ul_load_setup(c, l);
+	if (rc == 0 && (vpc_get_stats(c, &s0) != 0 || ul_host_ctrs(&h0) != 0))
+		rc = 1;
+	ovl0 = ov_vctr(c, OV_VPC, VC(ovl_rx_packets));
+	miss0 = ov_vctr(c, OV_VPC, VC(map_miss));
+	t0 = now_us();
+	if (rc == 0 && ul_load_go(l) != 0)
+		rc = 1;
+	for (i = 0; i < UL_FLIPS && rc == 0; i++) {
+		addr = (i & 1) != 0 ? OV_LOCAL : OV_LOCAL2;
+		if (ul_commit_local(c, addr) != 0) {
+			printf("    FAIL: flip %d to %#x: errno %d\n", i, addr,
+			    errno);
+			rc = 1;
+		} else {
+			atomic_store(&l->local, addr);
+			usleep(UL_DWELL_US);
+		}
+	}
+	ul_load_stop(l);
+	t0 = now_us() - t0;
+	if (rc == 0 && ul_settled(c, &s1, &h1) != 0) {
+		printf("    FAIL: the counters never settled\n");
+		rc = 1;
+	}
+	if (rc != 0) {
+		free(l);
+		return (rc);
+	}
+	rx = (long long)(s1.underlay_rx_packets - s0.underlay_rx_packets);
+	nop = (long long)(h1.noport - h0.noport);
+	qd = (long long)(h1.qdrops - h0.qdrops);
+	ovl = ov_vctr(c, OV_VPC, VC(ovl_rx_packets)) - ovl0;
+	miss = ov_vctr(c, OV_VPC, VC(map_miss)) - miss0;
+	utx = (long long)(s1.underlay_tx_packets - s0.underlay_tx_packets);
+	nomem = (long long)(s1.nomem - s0.nomem);
+	txe = (long long)(s1.tx_error - s0.tx_error);
+	nou = (long long)(s1.no_underlay - s0.no_underlay);
+	printf("[%d flips in %.1f s; receive: %lld sent = underlay_rx %lld "
+	    "+ noport %lld + netisr drops %lld; send: %lld into ovl-7, "
+	    "ovl_rx %lld = underlay_tx %lld + nomem %lld + tx_error %lld + "
+	    "no_underlay %lld + map_miss %lld] ", UL_FLIPS,
+	    t0 / 1e6, (long long)atomic_load(&l->rx_sent), rx, nop,
+	    qd, (long long)atomic_load(&l->tx_sent), ovl, utx, nomem, txe,
+	    nou, miss);
+	ASSERT_EQ(atomic_load(&l->errs), 0);
+	ASSERT_EQ(atomic_load(&l->rx_sent) > 0, 1);
+	ASSERT_EQ(rx > 0 && nop > 0 && utx > 0, 1);
+	ASSERT_EQ(atomic_load(&l->rx_sent), rx + nop + qd);
+	ASSERT_EQ(ovl, utx + nomem + txe + nou + miss);
+	free(l);
+	return (0);
+}
+
+/*
+ * Shutdown under the same load: the node goes while both paths run.
+ * Afterwards port 4789 of both locals is free, no vpc node is left, and
+ * dmesg has no lock order reversal (the run's check covers the rest).
+ */
+static int
+test_ul_shutdown_under_load(struct vpc_ctx *c)
+{
+	struct ng_vpc_stats s0, s1;
+	struct ng_vpc_version v;
+	struct ul_load *l;
+	int rc;
+
+	if ((l = malloc(sizeof(*l))) == NULL)
+		return (1);
+	rc = ul_load_setup(c, l);
+	if (rc == 0 && vpc_get_stats(c, &s0) != 0)
+		rc = 1;
+	if (rc == 0 && ul_load_go(l) != 0)
+		rc = 1;
+	if (rc == 0) {
+		sleep(1);
+		if (vpc_get_stats(c, &s1) != 0)
+			rc = 1;
+	}
+	/* The node goes, its socket receiving and ovl-7 sending. */
+	if (rc == 0 && NgSendAsciiMsg(c->cs, c->path, "shutdown") < 0)
+		rc = 1;
+	if (rc == 0)
+		usleep(300000);
+	ul_load_stop(l);
+	if (rc != 0) {
+		free(l);
+		return (rc);
+	}
+	printf("[before the shutdown: underlay_rx %ju, underlay_tx %ju; "
+	    "%lld datagrams, %lld frames sent in all] ",
+	    (uintmax_t)(s1.underlay_rx_packets - s0.underlay_rx_packets),
+	    (uintmax_t)(s1.underlay_tx_packets - s0.underlay_tx_packets),
+	    (long long)atomic_load(&l->rx_sent),
+	    (long long)atomic_load(&l->tx_sent));
+	ASSERT_EQ(atomic_load(&l->errs), 0);
+	free(l);
+	ASSERT_EQ(s1.underlay_rx_packets > s0.underlay_rx_packets, 1);
+	ASSERT_EQ(s1.underlay_tx_packets > s0.underlay_tx_packets, 1);
+	ASSERT_EQ(ul_bind_wait(OV_LOCAL, 0), 0);
+	ASSERT_EQ(ul_bind_wait(OV_LOCAL2, 0), 0);
+	ASSERT_ERRNO(vpc_msg_resp(c, NGM_VPC_GETVERSION, NULL, 0, &v,
+	    sizeof(v)), ENOENT);
+	ASSERT_EQ(ov_sh("ngctl list | grep -Eq 'Type: vpc[[:space:]]'"), -1);
+	ASSERT_EQ(vpc_dmesg_has("lock order reversal"), 0);
+	return (0);
+}
+
+/*
+ * A node with a bound underlay socket holds the module: kldunload
+ * fails (EBUSY) and the socket stays bound.  Once the node is shut
+ * down the unload succeeds and the port is free.  The module is loaded
+ * again for the cases after this one.
+ */
+static int
+test_unload_busy_with_socket(struct vpc_ctx *c)
+{
+	int i, rc, err, loaded, reload;
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_ERRNO(vpc_kld_unload(), EBUSY);
+	ASSERT_EQ(vpc_kld_loaded(), 1);
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	vpc_teardown(c);
+	/* The shutdown message is queued: EBUSY until it has run. */
+	for (i = 0; i < 40; i++) {
+		if ((rc = vpc_kld_unload()) == 0 || errno != EBUSY)
+			break;
+		usleep(50000);
+	}
+	err = errno;
+	loaded = vpc_kld_loaded();
+	reload = vpc_kld_ensure();
+	if (rc != 0)
+		printf("    unload after shutdown: errno %d\n", err);
+	ASSERT_EQ(rc, 0);
+	ASSERT_EQ(loaded, 0);
+	ASSERT_OK(reload);
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), 0);
+	return (0);
+}
+
 /* A datagram at the socket: one packet, its UDP payload in bytes. */
 static int
 test_ul_counts_rx(struct vpc_ctx *c)
@@ -7438,38 +7853,35 @@ test_stats_concurrent_with_traffic(struct vpc_ctx *c)
 	return (0);
 }
 
-#if 0	/* Task 5: the commit under load, through ip_output */
 /*
  * A commit lands while packets flow (spec G3, plan review focus 1):
  * GA_N destinations of VPC 7 are mapped to VTEP A, and each of
  * GA_COMMITS commits remaps all of them at once, to B, then back to A,
  * and so on.  A sender cycles through the destinations on ovl-7
- * without stopping; ng_vpc encapsulates each frame and sends it out
- * ksock with a sockaddr tag naming its VTEP.
+ * without stopping, a sequence number in each frame; ng_vpc
+ * encapsulates each frame and sends it by ip_output() to its VTEP.
+ * Two UDP receivers, at A's and B's 4789 (aliases of lo0), sort the
+ * datagrams by VTEP and record, for each sequence number, the VTEP it
+ * went to.
  *
- * An ng_tag node on ksock sorts by that tag: frames to A leave by its
- * "a", everything else by "b", to the hooks "ga" and "gb" of a socket
- * node that does nothing but receive.  Each frame is handled whole in
- * the sender's thread (ovl-7, ksock, the tag node and the socket are
- * all called directly), and both hooks feed one socket queue, so the
- * receiver sees frames in the order ng_vpc chose their VTEP; the
- * sequence number in each frame checks that.  (Receiving on the
- * sending, committing socket node instead, a few frames in 80,000
- * arrived one to seven places late: Netgraph queued them at that
- * node.  Not ng_vpc's, but it would blur the check.)
- *
- * The committer waits until the receiver has seen GA_PHASE frames in
- * the current direction, counts the next commit as issued, and sends
- * it.  With every commit seen, the stream must be A...A B...B A...A,
- * one change of direction per commit.  A violation is a frame whose
- * VTEP differs from the last frame's while no commit is outstanding:
+ * Each frame is handled whole in the sender's thread (ng_socket,
+ * ovl-7, ip_output), so the sequence numbers are the order in which
+ * ng_vpc chose the VTEPs.  The two receivers' arrivals cannot be
+ * merged in that order (each socket keeps its own), so the stream is
+ * judged after the run, by sequence number: it must read A...A B...B
+ * A...A, one change of VTEP per commit.  A change more is a violation:
  * a frame to the old VTEP after one to the new, i.e. a packet that saw
  * part of a generation, or a generation older than one already seen.
+ * Each receiver also checks that its own datagrams come in order.
+ *
+ * The committer waits until GA_PHASE datagrams have reached the
+ * current VTEP since its last commit returned, then sends the next.
  *
  * Expected: no violation, every commit seen, no reordering, and no
  * frame dropped because of a commit: map_miss 0, every frame counted
- * in (ovl_rx) handed to ksock or counted nomem (the socket's buffer
- * full), and every one handed to ksock received.
+ * in (ovl_rx) sent (underlay_tx) or counted nomem (the loopback's queue
+ * full).  A datagram the receiving socket had no room for is lost
+ * without a trace in the order; nothing is judged on it.
  */
 #define	GA_N		1000
 #define	GA_COMMITS	100
@@ -7478,24 +7890,23 @@ test_stats_concurrent_with_traffic(struct vpc_ctx *c)
 #define	GA_VTEP_B	IP4(198, 18, 0, 10)
 #define	GA_LEN		100
 #define	GA_SEQ_OFF	42
+#define	GA_MAXSEQ	(16u << 20)	/* the record's size, in frames */
+#define	GA_NONE		0xff
 
 struct ga_state {
 	struct vpc_ctx	*c;
-	struct vpc_ctx	r;		/* the receiving socket node */
+	int		fd[2];		/* the receivers at A and B */
 	uint8_t		(*f)[GA_LEN];	/* a frame per destination */
-	volatile int	stop;
-	atomic_int	issued;		/* commits counted before sent */
-	atomic_int	changes;	/* direction changes seen */
-	atomic_llong	since;		/* frames since the last change */
-	int		dir;		/* receiver: 0 = A, 1 = B */
-	long long	seen[2];
-	long long	violations;
+	uint8_t		*vtep;		/* by sequence number: 0, 1, none */
+	atomic_int	stop;
+	atomic_llong	seen[2];	/* datagrams at A, at B */
 	long long	reordered;
 	long long	other;
 	long long	got;
 	long long	sent;
 	long long	refused;
-	uint64_t	last_seq;
+	uint64_t	last_seq[2];
+	uint64_t	max_seq;
 };
 
 static void *
@@ -7505,7 +7916,8 @@ ga_sender(void *a0)
 	uint64_t seq;
 	uint32_t i;
 
-	for (seq = 1, i = 0; !s->stop; seq++, i = (i + 1) % GA_N) {
+	for (seq = 1, i = 0; atomic_load(&s->stop) == 0 && seq < GA_MAXSEQ;
+	    seq++, i = (i + 1) % GA_N) {
 		memcpy(s->f[i] + GA_SEQ_OFF, &seq, sizeof(seq));
 		if (vpc_send(s->c, "o", s->f[i], GA_LEN) == 0)
 			s->sent++;
@@ -7515,64 +7927,72 @@ ga_sender(void *a0)
 	return (NULL);
 }
 
+/* One datagram from receiver d: record its sequence number's VTEP. */
+static void
+ga_record(struct ga_state *s, int d, const uint8_t *b, ssize_t n)
+{
+	uint64_t seq;
+
+	if (n != 8 + GA_LEN || b[0] != 0x08 || be32dec(b + 4) >> 8 != OV_VNI) {
+		s->other++;
+		return;
+	}
+	memcpy(&seq, b + 8 + GA_SEQ_OFF, sizeof(seq));
+	if (seq == 0 || seq >= GA_MAXSEQ || s->vtep[seq] != GA_NONE) {
+		s->other++;
+		return;
+	}
+	s->got++;
+	if (seq <= s->last_seq[d]) {
+		if (s->reordered < 4)	/* the first few, to see */
+			printf("<%ju after %ju at %c> ", (uintmax_t)seq,
+			    (uintmax_t)s->last_seq[d], "AB"[d]);
+		s->reordered++;
+	}
+	s->last_seq[d] = seq;
+	s->vtep[seq] = (uint8_t)d;
+	if (seq > s->max_seq)
+		s->max_seq = seq;
+	atomic_fetch_add(&s->seen[d], 1);
+}
+
+/* Whatever the receivers hold now, without waiting. */
+static void
+ga_drain(struct ga_state *s)
+{
+	uint8_t b[VPC_MAXFRAME];
+	ssize_t n;
+	int d;
+
+	for (d = 0; d < 2; d++)
+		while ((n = recv(s->fd[d], b, sizeof(b), MSG_DONTWAIT)) > 0)
+			ga_record(s, d, b, n);
+}
+
 static void *
 ga_receiver(void *a0)
 {
 	struct ga_state *s = a0;
-	uint8_t b[VPC_MAXFRAME];
-	char hook[NG_HOOKSIZ];
-	uint64_t seq;
-	int d, n;
+	struct pollfd p[2];
 
-	while (!s->stop) {
-		n = vpc_recv(&s->r, hook, sizeof(hook), b, sizeof(b), 50);
-		if (n <= 0)
-			continue;
-		if (n != 8 + GA_LEN) {
-			s->other++;
-			continue;
-		}
-		if (strcmp(hook, "ga") == 0)
-			d = 0;
-		else if (strcmp(hook, "gb") == 0)
-			d = 1;
-		else {
-			s->other++;
-			continue;
-		}
-		s->got++;
-		s->seen[d]++;
-		memcpy(&seq, b + 8 + GA_SEQ_OFF, sizeof(seq));
-		if (seq <= s->last_seq) {
-			if (s->reordered < 4)	/* the first few, to see */
-				printf("<%ju after %ju on %s> ", (uintmax_t)seq,
-				    (uintmax_t)s->last_seq, hook);
-			s->reordered++;
-		}
-		s->last_seq = seq;
-		if (d != s->dir) {
-			if (atomic_load(&s->changes) >= atomic_load(&s->issued)) {
-				s->violations++;
-				continue;
-			}
-			s->dir = d;
-			atomic_store(&s->since, 0);
-			atomic_fetch_add(&s->changes, 1);
-		}
-		atomic_fetch_add(&s->since, 1);
+	p[0].fd = s->fd[0];
+	p[1].fd = s->fd[1];
+	while (atomic_load(&s->stop) == 0) {
+		p[0].events = p[1].events = POLLIN;
+		if (poll(p, 2, 50) > 0)
+			ga_drain(s);
 	}
 	return (NULL);
 }
 
-/* Until k changes are seen and GA_PHASE frames since, within 10 s. */
+/* Until GA_PHASE datagrams past base reached VTEP d, within 10 s. */
 static int
-ga_wait(struct ga_state *s, int k)
+ga_wait(struct ga_state *s, int d, long long base)
 {
 	int i;
 
 	for (i = 0; i < 10000; i++) {
-		if (atomic_load(&s->changes) == k &&
-		    atomic_load(&s->since) >= GA_PHASE)
+		if (atomic_load(&s->seen[d]) - base >= GA_PHASE)
 			return (0);
 		usleep(1000);
 	}
@@ -7584,29 +8004,47 @@ ga_run(struct vpc_ctx *c, struct ga_state *s, struct ng_vpc_map *m)
 {
 	struct ng_vpc_tx_begin_resp b;
 	uint32_t i;
-	int k;
+	int d, k;
 
+	if (ga_wait(s, 0, 0) != 0) {
+		printf("    FAIL: nothing reached VTEP A\n");
+		return (1);
+	}
 	for (k = 1; k <= GA_COMMITS; k++) {
-		if (ga_wait(s, k - 1) != 0) {
-			printf("    FAIL: commit %d: %d changes, %lld since\n",
-			    k, atomic_load(&s->changes),
-			    (long long)atomic_load(&s->since));
-			return (1);
-		}
+		d = k & 1;
 		for (i = 0; i < GA_N; i++)
-			m[i].vtep = (k & 1) != 0 ? GA_VTEP_B : GA_VTEP_A;
+			m[i].vtep = d != 0 ? GA_VTEP_B : GA_VTEP_A;
 		ASSERT_OK(tx_begin(c, 0, 0, &b));
 		ASSERT_OK(tx_maps_batched(c, NGM_VPC_TX_ADDMAP, b.tx_id, m,
 		    GA_N, 500));
-		atomic_fetch_add(&s->issued, 1);
 		ASSERT_OK(tx_commit(c, b.tx_id, b.active_generation, 0,
 		    NULL));
-	}
-	if (ga_wait(s, GA_COMMITS) != 0) {
-		printf("    FAIL: the last commit was not seen\n");
-		return (1);
+		if (ga_wait(s, d, atomic_load(&s->seen[d])) != 0) {
+			printf("    FAIL: commit %d not seen (%lld at A, %lld "
+			    "at B)\n", k, (long long)atomic_load(&s->seen[0]),
+			    (long long)atomic_load(&s->seen[1]));
+			return (1);
+		}
 	}
 	return (0);
+}
+
+/* The changes of VTEP in s->vtep, in sequence order. */
+static long long
+ga_changes(const struct ga_state *s)
+{
+	long long n = 0;
+	uint64_t seq;
+	int last = GA_NONE;
+
+	for (seq = 1; seq <= s->max_seq; seq++) {
+		if (s->vtep[seq] == GA_NONE)
+			continue;
+		if (last != GA_NONE && s->vtep[seq] != last)
+			n++;
+		last = s->vtep[seq];
+	}
+	return (n);
 }
 
 static int
@@ -7614,19 +8052,21 @@ test_gen_atomic_under_load(struct vpc_ctx *c)
 {
 	static uint8_t f[GA_N][GA_LEN];
 	static struct ng_vpc_map m[GA_N];
-	struct ng_tag_hookin *hi;
 	struct ng_vpc_tx_begin_resp b;
 	struct ng_vpc_stats s0, s1;
 	struct ga_state s;
 	pthread_t ts, tr;
-	char tag[NG_PATHSIZ];
-	u_char hb[sizeof(*hi) + 64];
-	long long ovl0, ovl, miss0, miss, ksock, nomem;
+	long long ovl0, ovl, miss0, miss, utx, nomem, changes;
 	uint32_t i;
-	int rb, rc;
+	int d, h, rb, rc;
 
-	if (ov_setup(c, OV_NOKS) != 0)
+	if (ov_setup(c, 0) != 0)
 		return (1);
+	ASSERT_SYS(h = ov_has_addr("198.18.0.10"));
+	if (!h) {
+		ov_undo("ifconfig lo0 inet 198.18.0.10 -alias");
+		ASSERT_OK(ov_sh("ifconfig lo0 inet 198.18.0.10/32 alias"));
+	}
 	memset(m, 0, sizeof(m));
 	for (i = 0; i < GA_N; i++) {
 		m[i].vpc_id = OV_VPC;
@@ -7639,75 +8079,66 @@ test_gen_atomic_under_load(struct vpc_ctx *c)
 	    500));
 	ASSERT_OK(tx_commit(c, b.tx_id, b.active_generation, 0, NULL));
 
-	/* The tag node on ksock: A's tag out "a", the rest out "b". */
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "mkpeer { type=\"tag\" "
-	    "ourhook=\"%s\" peerhook=\"x\" }", NG_VPC_HOOK_KSOCK));
-	snprintf(tag, sizeof(tag), "%s_ga", c->node);
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, ov_ks_path(c), "name { name=\"%s\" }",
-	    tag));
-	strlcat(tag, ":", sizeof(tag));
-	ov_node("%s", tag);
 	memset(&s, 0, sizeof(s));
 	s.c = c;
 	s.f = f;
-	s.r = *c;
-	ASSERT_SYS(vpc_sockets(&s.r));
-	(void)ov_fd(s.r.cs);
-	(void)ov_fd(s.r.ds);
-	ASSERT_SYS(NgSendAsciiMsg(s.r.cs, ".:", "connect { path=\"%s\" "
-	    "ourhook=\"ga\" peerhook=\"a\" }", tag));
-	ASSERT_SYS(NgSendAsciiMsg(s.r.cs, ".:", "connect { path=\"%s\" "
-	    "ourhook=\"gb\" peerhook=\"b\" }", tag));
-	memset(hb, 0, sizeof(hb));
-	hi = (struct ng_tag_hookin *)(void *)hb;
-	strlcpy(hi->thisHook, "x", sizeof(hi->thisHook));
-	strlcpy(hi->ifMatch, "a", sizeof(hi->ifMatch));
-	strlcpy(hi->ifNotMatch, "b", sizeof(hi->ifNotMatch));
-	hi->tag_cookie = NGM_KSOCKET_COOKIE;
-	hi->tag_id = NG_KSOCKET_TAG_SOCKADDR_;
-	hi->tag_len = ov_tagdata(hi->tag_data, 0, GA_VTEP_A);
-	ASSERT_SYS(NgSendMsg(c->cs, tag, NGM_TAG_COOKIE, NGM_TAG_SET_HOOKIN,
-	    hi, sizeof(*hi) + hi->tag_len));
-	rb = 4 * 1024 * 1024;	/* fewer refusals; best effort */
-	(void)setsockopt(s.r.ds, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
+	ASSERT_SYS(s.fd[0] = ov_rx_open(GA_VTEP_A));
+	ASSERT_SYS(s.fd[1] = ov_rx_open(GA_VTEP_B));
+	for (d = 0; d < 2; d++) {
+		rb = 4 * 1024 * 1024;	/* fewer losses; best effort */
+		while (rb > 65536 && setsockopt(s.fd[d], SOL_SOCKET,
+		    SO_RCVBUF, &rb, sizeof(rb)) < 0)
+			rb /= 2;
+	}
+	if ((s.vtep = malloc(GA_MAXSEQ)) == NULL)
+		return (1);
+	memset(s.vtep, GA_NONE, GA_MAXSEQ);
 
 	ASSERT_OK(vpc_get_stats(c, &s0));
 	ovl0 = ov_vctr(c, OV_VPC, VC(ovl_rx_packets));
 	miss0 = ov_vctr(c, OV_VPC, VC(map_miss));
-	ASSERT_OK(pthread_create(&tr, NULL, ga_receiver, &s));
-	ASSERT_OK(pthread_create(&ts, NULL, ga_sender, &s));
+	rc = pthread_create(&tr, NULL, ga_receiver, &s);
+	if (rc == 0 && (rc = pthread_create(&ts, NULL, ga_sender, &s)) != 0) {
+		atomic_store(&s.stop, 1);
+		(void)pthread_join(tr, NULL);
+	}
+	if (rc != 0) {
+		free(s.vtep);
+		return (1);
+	}
 	rc = ga_run(c, &s, m);
-	s.stop = 1;
+	atomic_store(&s.stop, 1);
 	(void)pthread_join(ts, NULL);
-	usleep(200000);		/* the receiver drains the socket */
 	(void)pthread_join(tr, NULL);
-	while (vpc_recv(&s.r, NULL, 0, f[0], sizeof(f[0]), 100) > 0)
-		s.got++;	/* after the last check: counted, not judged */
+	usleep(200000);		/* the netisr queue drains */
+	ga_drain(&s);
+	changes = ga_changes(&s);
+	free(s.vtep);
 	if (rc != 0)
 		return (rc);
 	ASSERT_OK(vpc_get_stats(c, &s1));
 	ovl = ov_vctr(c, OV_VPC, VC(ovl_rx_packets)) - ovl0;
 	miss = ov_vctr(c, OV_VPC, VC(map_miss)) - miss0;
-	ksock = (long long)(s1.ksock_tx_packets - s0.ksock_tx_packets);
+	utx = (long long)(s1.underlay_tx_packets - s0.underlay_tx_packets);
 	nomem = (long long)(s1.nomem - s0.nomem);
-	printf("[%d commits of %d mappings, %d seen; %lld frames sent, "
-	    "%lld to A, %lld to B; violations %lld, reordered %lld; "
-	    "ovl_rx %lld = ksock_tx %lld + nomem %lld; map_miss %lld; "
-	    "received %lld] ", atomic_load(&s.issued), GA_N,
-	    atomic_load(&s.changes), s.sent, s.seen[0], s.seen[1],
-	    s.violations, s.reordered, ovl, ksock, nomem, miss, s.got);
-	ASSERT_EQ(s.violations, 0);
+	printf("[%d commits of %d mappings; %lld frames sent, %lld received "
+	    "(%lld at A, %lld at B); %lld changes of VTEP, violations %lld, "
+	    "reordered %lld; ovl_rx %lld = underlay_tx %lld + nomem %lld; "
+	    "tx_error %ju; map_miss %lld] ", GA_COMMITS, GA_N, s.sent, s.got,
+	    (long long)atomic_load(&s.seen[0]),
+	    (long long)atomic_load(&s.seen[1]), changes,
+	    changes - GA_COMMITS, s.reordered, ovl, utx, nomem,
+	    (uintmax_t)(s1.tx_error - s0.tx_error), miss);
+	ASSERT_EQ(changes - GA_COMMITS, 0);
 	ASSERT_EQ(s.reordered, 0);
 	ASSERT_EQ(s.other, 0);
-	ASSERT_EQ(atomic_load(&s.changes), GA_COMMITS);
 	ASSERT_EQ(miss, 0);
 	ASSERT_EQ(ovl, s.sent);
-	ASSERT_EQ(ovl, ksock + nomem);
-	ASSERT_EQ(s.got, ksock);
+	ASSERT_EQ(ovl, utx + nomem);
+	ASSERT_EQ(s.got <= utx, 1);
 	ASSERT_EQ(s.refused, 0);
 	return (0);
 }
-#endif
 
 /* For node_lifecycle: config in every table, and an open transaction. */
 static int
@@ -7745,6 +8176,7 @@ static const struct vpc_case vpc_cases[] = {
 	{ "constructor_refused_in_vnet_jail",
 	    test_constructor_refused_in_vnet_jail },
 	{ "unload_busy",		test_unload_busy },
+	{ "unload_busy_with_socket",	test_unload_busy_with_socket },
 	{ "tx_basic",			test_tx_basic },
 	{ "tx_validation",		test_tx_validation },
 	{ "tx_estale",			test_tx_estale },
@@ -7810,6 +8242,8 @@ static const struct vpc_case vpc_cases[] = {
 	{ "ul_close_on_shutdown",	test_ul_close_on_shutdown },
 	{ "ul_counts_rx",		test_ul_counts_rx },
 	{ "ul_close_under_rx",		test_ul_close_under_rx },
+	{ "ul_rebind_under_load",	test_ul_rebind_under_load },
+	{ "ul_shutdown_under_load",	test_ul_shutdown_under_load },
 	{ "ul_icmp_err",		test_ul_icmp_err },
 	{ "stats_every_counter",	test_stats_every_counter },
 	{ "stats_paged_ceiling",	test_stats_paged_ceiling },
@@ -7819,9 +8253,7 @@ static const struct vpc_case vpc_cases[] = {
 	{ "reset_page_hold_flat",	test_reset_page_hold_flat },
 	{ "stats_concurrent_with_traffic",
 	    test_stats_concurrent_with_traffic },
-#if 0	/* Task 5: the commit under load, through ip_output */
 	{ "gen_atomic_under_load",	test_gen_atomic_under_load },
-#endif
 	{ "tx_no_leak",			test_tx_no_leak },
 	{ "node_lifecycle",		test_node_lifecycle },
 };

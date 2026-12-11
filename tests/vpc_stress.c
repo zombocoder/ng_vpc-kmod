@@ -39,8 +39,10 @@
  *
  * stress: secs (default 1800) of all of that at once, plus the reverse
  * flows (R into pol-1, pol-2, fab-3, fab-4), the guest's and the
- * router's ARP, the overlay both ways over a real ng_ksocket on lo0
- * (send to 1,000 mapped destinations, receive VXLAN from the peer),
+ * router's ARP, the overlay both ways over the node's own underlay
+ * socket, bound by the commit to local (198.18.0.1, an alias of lo0):
+ * send to 1,000 mapped destinations through ip_output(), receive VXLAN
+ * from the peer through the socket's tunnelling callback;
  * traffic into the churned endpoints through their hubs, a commit
  * every 100 ms (the 1,000 mappings flip VTEP, port 1 is set again,
  * port 200 is added or deleted), and a thread polling every stats and
@@ -63,7 +65,6 @@
 #include <arpa/inet.h>
 
 #include <netgraph.h>
-#include <netgraph/ng_ksocket.h>
 
 #include <err.h>
 #include <poll.h>
@@ -87,8 +88,7 @@
 #define	CH_EPS		50
 #define	EP_SPARE	200		/* added and deleted by commits */
 #define	NMAPS		1000
-#define	KS_ADDR		IP4(127, 0, 0, 2)
-#define	LOCAL		IP4(198, 18, 0, 1)
+#define	LOCAL		IP4(198, 18, 0, 1)	/* stress: the socket's */
 #define	PEER		IP4(198, 18, 0, 2)
 #define	VTEP_A		IP4(198, 18, 0, 9)
 #define	VTEP_B		IP4(198, 18, 0, 10)
@@ -303,9 +303,10 @@ configure(struct vpc_ctx *c)
 	sv.vpc.inner_mtu = 1390;
 	if (vpc_msg(c, NGM_VPC_TX_SETVPC, &sv, sizeof(sv)) != 0)
 		return (-1);
+	/* stress only: the commit binds the underlay socket to it. */
 	memset(&sl, 0, sizeof(sl));
 	sl.tx_id = txid;
-	sl.local = LOCAL;
+	sl.local = stress ? LOCAL : 0;
 	if (vpc_msg(c, NGM_VPC_TX_SETLOCAL, &sl, sizeof(sl)) != 0)
 		return (-1);
 	memset(&sp, 0, sizeof(sp));
@@ -870,7 +871,7 @@ udp_bind(uint32_t addr, uint16_t port, int any)
 
 static int udp_fd[3] = { -1, -1, -1 };	/* VTEP A, VTEP B, PEER */
 
-/* The peer: VXLAN, VNI 7, from REMOTE to guest 1, to the ksocket. */
+/* The peer: VXLAN, VNI 7, from REMOTE to guest 1, to the socket. */
 static void *
 udp_sender(void *arg __unused)
 {
@@ -882,7 +883,7 @@ udp_sender(void *arg __unused)
 	to.sin_len = sizeof(to);
 	to.sin_family = AF_INET;
 	to.sin_port = htons(NG_VPC_VXLAN_PORT);
-	to.sin_addr.s_addr = KS_ADDR;
+	to.sin_addr.s_addr = LOCAL;
 	memset(d, 0, 8);
 	d[0] = 0x08;
 	be32enc(d + 4, VNI << 8);
@@ -1079,12 +1080,6 @@ hooks_up(void)
 	if (!stress)
 		return (0);
 	if (vpc_hook(&vc, "o", "ovl-7") != 0)
-		return (-1);
-	if (NgSendAsciiMsg(vc.cs, vc.path, "mkpeer { type=\"ksocket\" "
-	    "ourhook=\"ksock\" peerhook=\"inet/dgram/udp\" }") < 0)
-		return (-1);
-	snprintf(n, sizeof(n), "%sksock", vc.path);
-	if (NgSendAsciiMsg(vc.cs, n, "bind inet/127.0.0.2:4789") < 0)
 		return (-1);
 	return (0);
 }
@@ -1292,7 +1287,8 @@ main(int argc, char **argv)
 		    "%lld, counters backwards %lld); reverse sent %lld got "
 		    "%lld; churn hubs sent %lld got back %lld; overlay sent "
 		    "%lld, VTEPs got %lld; peer sent %lld, decapsulated %lld; "
-		    "underlay tx %ju rx %ju; binding_miss %ju\n",
+		    "underlay tx %ju rx %ju; binding_miss %ju, no_underlay "
+		    "%ju, tx_error %ju\n",
 		    (long long)atomic_load(&sx.commits),
 		    (long long)atomic_load(&sx.commit_err),
 		    (long long)atomic_load(&sx.polls),
@@ -1310,7 +1306,9 @@ main(int argc, char **argv)
 		    a.st.underlay_tx_packets),
 		    (uintmax_t)(b.st.underlay_rx_packets -
 		    a.st.underlay_rx_packets),
-		    (uintmax_t)(b.st.binding_miss - a.st.binding_miss));
+		    (uintmax_t)(b.st.binding_miss - a.st.binding_miss),
+		    (uintmax_t)(b.st.no_underlay - a.st.no_underlay),
+		    (uintmax_t)(b.st.tx_error - a.st.tx_error));
 		CHECK(atomic_load(&sx.commit_err) == 0, "commits failed");
 		CHECK(atomic_load(&sx.commits) >= secs * 5, "too few commits");
 		CHECK(atomic_load(&sx.poll_err) == 0, "polls failed");
@@ -1320,6 +1318,10 @@ main(int argc, char **argv)
 		    atomic_load(&sx.rev_got) > 0, "a direction never worked");
 		CHECK(b.st.binding_miss == a.st.binding_miss,
 		    "binding_miss moved");
+		/* The socket is bound throughout, both VTEPs listen. */
+		CHECK(b.st.no_underlay == a.st.no_underlay,
+		    "no_underlay moved");
+		CHECK(b.st.tx_error == a.st.tx_error, "tx_error moved");
 	}
 
 	/* Shut everything down; the type must drop to zero in use. */
