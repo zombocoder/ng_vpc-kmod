@@ -17,12 +17,11 @@ no differences. The package `ng-vpc-0.2.0.1501000.pkg` (categories
 `kld net`) lists `ng_vpc.ko` under `/boot/modules` and `ng_vpc.4.gz`.
 
 `distinfo` is made with `make makesum` from the tarball GitHub serves for
-the tag and committed after it (it still holds the v0.1.0 entry until
-then), because the tag cannot contain the hash of its own tarball.
+the tag and committed after it, because the tag cannot contain the hash of its own tarball.
 
 ## Not done
 
 `poudriere testport` has not been run.
 
-`portlint -AC` (2.25.0) reports only the missing `distinfo` entry for
-0.2.0 before the tag; it is re-run once `distinfo` is made.
+`portlint -AC` (2.25.0) with the 0.2.0 `distinfo`: 0 fatal errors; one
+warning, the advice to set `DEVELOPER=yes`.
