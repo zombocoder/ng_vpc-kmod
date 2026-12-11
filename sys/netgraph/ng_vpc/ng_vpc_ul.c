@@ -16,8 +16,8 @@
  * then closes the old one (ul_destroy()).  Shutdown closes the socket
  * the same way before priv goes.
  *
- * Closing takes two waits for the net epoch (spec section 4.4, Ruling
- * R3).  The first bounds the packets that loaded the socket from priv
+ * Closing takes two waits for the net epoch (spec section 4.4; see
+ * ul_destroy()).  The first bounds the packets that loaded the socket from priv
  * (the send side).  It does not stop receives: the pcb stays in the
  * lookup hash until soclose(), so datagrams keep reaching udp_append()
  * after it.  The callbacks are never cleared before the close:
@@ -126,21 +126,6 @@ ngvpc_ul_publish(priv_p priv, struct socket *so, uint32_t addr)
 	priv->ul_addr = addr;
 	if (old != NULL)
 		ul_destroy(old);
-}
-
-/*
- * Control: close a socket ngvpc_ul_prepare() made that was never
- * published.  It was bound, so its callbacks may be running: the same
- * close as for a published one.
- */
-void
-ngvpc_ul_abort(struct socket *so)
-{
-
-	KASSERT(!in_epoch(net_epoch_preempt),
-	    ("%s: inside the net epoch", __func__));
-	if (so != NULL)
-		ul_destroy(so);
 }
 
 /* Control and shutdown: no socket any more. */

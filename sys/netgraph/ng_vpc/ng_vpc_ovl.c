@@ -216,7 +216,7 @@ ovl_hook(priv_p priv, uint32_t vpc)
  * (broadcast, multicast, promiscuous, VLAN tag, timestamps); FIB 0.
  * M_PKTHDR and the flags that describe storage stay.  A send tag
  * (never on a received packet; it shares the rcvif slot) is released
- * first.  Both paths use FIB 0, the host's (Ruling R1).
+ * first.  Both paths use FIB 0, the host's default.
  */
 void
 ngvpc_mbuf_scrub(struct mbuf *m)
@@ -290,9 +290,9 @@ ovl_arp_reply(priv_p priv, const struct ngvpc_vpc *vpc, hook_p hook,
  * it, put VXLAN with vni and the outer IPv4/UDP headers in front, and
  * hand it to ip_output() in the host's VNET.  DF is set, so a datagram
  * too long for the route is refused (EMSGSIZE), never fragmented.  The
- * route is looked up in FIB 0, which the scrub sets (Ruling R1), and
- * the host's firewall sees the datagram with no tag or flag of the
- * router's VNET.  Consumes m.
+ * route is looked up in FIB 0, which the scrub sets, and the host's
+ * firewall sees the datagram with no tag or flag of the router's VNET.
+ * Consumes m.
  */
 static void
 ovl_send(priv_p priv, struct mbuf *m, uint32_t vni, uint32_t local,
@@ -418,9 +418,12 @@ drop:
  * every call (ng_vpc_ul.c).
  *
  * Everything is judged by the generation loaded here: its peers, VNIs
- * and bindings, and its local as the host's own address.  A datagram
- * that reaches the socket a commit is replacing, after the new
- * generation is published, is judged the same way.  Always consumes m.
+ * and bindings, and its local as the host's own address.  A commit
+ * that moves local has two windows where socket and generation differ,
+ * both harmless for that reason: the new socket, bound before the
+ * publish, may receive while the old generation is still active, and
+ * the socket being replaced may receive after the new generation is
+ * published.  Always consumes m.
  */
 bool
 ngvpc_ul_input(struct mbuf *m, int off, struct inpcb *inp __unused,

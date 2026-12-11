@@ -5300,10 +5300,10 @@ ov_jail_to_vtep(struct vpc_ctx *c, int jid, int fib, int fd)
 }
 
 /*
- * The send scrub sets FIB 0 (Ruling R1): the router sends through its
- * FIB 1, and the frame reaches ng_vpc carrying FIB 1.  The host's FIB
- * 1 rejects the VTEP, so a datagram that kept FIB 1 would be refused
- * (tx_error).  net.fibs is raised to 2 if it is lower, on the host and
+ * The send scrub sets FIB 0, the host's default: the router sends
+ * through its FIB 1, and the frame reaches ng_vpc carrying FIB 1.  The
+ * host's FIB 1 rejects the VTEP, so a datagram that kept FIB 1 would be
+ * refused (tx_error).  net.fibs is raised to 2 if it is lower, on the host and
  * in the jail (it only grows; it stays at 2).
  */
 static int
@@ -5351,6 +5351,11 @@ struct ov_pf_mtag {
 	uint16_t	if_idxgen;
 	struct sockaddr_storage dst;
 };
+#ifdef __amd64__
+/* sizeof(struct pf_mtag) in sys/netpfil/pf/pf_mtag.h on FreeBSD 15.1. */
+_Static_assert(sizeof(struct ov_pf_mtag) == 160,
+    "struct ov_pf_mtag no longer matches struct pf_mtag");
+#endif
 #define	OV_PACKET_TAG_PF	21	/* sys/mbuf.h */
 
 /*
@@ -5857,8 +5862,8 @@ ul_flooder(void *arg)
 }
 
 /*
- * Close and rebind under receive load (the regression for review
- * finding C1, Ruling R3): a thread floods both locals' 4789 while the
+ * Close and rebind under receive load (close order: see ul_destroy()
+ * in ng_vpc_ul.c): a thread floods both locals' 4789 while the
  * control thread moves local between OV_LOCAL, OV_LOCAL2 and 0, each
  * move closing a socket datagrams are reaching, then shuts the node
  * down with the flood still running.  The debug kernel must survive it
@@ -7879,9 +7884,12 @@ test_stats_concurrent_with_traffic(struct vpc_ctx *c)
  *
  * Expected: no violation, every commit seen, no reordering, and no
  * frame dropped because of a commit: map_miss 0, every frame counted
- * in (ovl_rx) sent (underlay_tx) or counted nomem (the loopback's queue
- * full).  A datagram the receiving socket had no room for is lost
- * without a trace in the order; nothing is judged on it.
+ * in (ovl_rx) sent (underlay_tx) or counted nomem (an mbuf allocation
+ * or ip_output() failing with ENOBUFS).  A full loopback queue is not
+ * nomem: if_simloop() drops the datagram silently after ip_output()
+ * succeeded.  Such a datagram, and one the receiving socket had no
+ * room for, is lost without a trace in the order; nothing is judged
+ * on it.
  */
 #define	GA_N		1000
 #define	GA_COMMITS	100

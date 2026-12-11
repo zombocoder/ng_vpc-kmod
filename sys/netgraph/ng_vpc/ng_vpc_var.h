@@ -423,7 +423,6 @@ void	ngvpc_ovl_fini(priv_p priv);
  *   ngvpc_ul_publish: make so (bound to addr) the node's socket, then
  *                     close the one it replaces; on return no packet
  *                     and no callback can still use that one.
- *   ngvpc_ul_abort:   close a prepared socket that was never published.
  *   ngvpc_ul_close:   ngvpc_ul_publish(priv, NULL, 0).
  * Data side, inside the net epoch:
  *   ngvpc_ul_get:     the node's socket, or NULL; one load per packet.
@@ -435,7 +434,6 @@ void	ngvpc_ovl_fini(priv_p priv);
  */
 int	ngvpc_ul_prepare(priv_p priv, uint32_t addr, struct socket **sop);
 void	ngvpc_ul_publish(priv_p priv, struct socket *so, uint32_t addr);
-void	ngvpc_ul_abort(struct socket *so);
 void	ngvpc_ul_close(priv_p priv);
 struct socket *ngvpc_ul_get(priv_p priv);
 bool	ngvpc_ul_input(struct mbuf *m, int off, struct inpcb *inp,
