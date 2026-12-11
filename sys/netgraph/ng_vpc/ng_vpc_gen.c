@@ -1106,6 +1106,8 @@ tx_commit(priv_p priv, struct ng_mesg *msg, struct ng_mesg **rp)
 	struct ng_vpc_tx_commit_resp *r;
 	struct ngvpc_gen *a, *g;
 	struct ngvpc_tx *tx;
+	struct socket *so;
+	bool ul;
 	int error;
 
 	if ((q = NGVPC_ARG(msg, struct ng_vpc_tx_commit_req)) == NULL ||
@@ -1128,6 +1130,21 @@ tx_commit(priv_p priv, struct ng_mesg *msg, struct ng_mesg **rp)
 		NGV_CTR(priv, commits_failed, 1);
 		return (error);
 	}
+	/*
+	 * The underlay socket follows local (ng_vpc_ul.c).  A new local's
+	 * socket is bound before anything is published, so an address
+	 * that cannot be bound (EADDRNOTAVAIL, EADDRINUSE) fails the
+	 * commit with nothing changed.  An unchanged local leaves the
+	 * socket alone.
+	 */
+	KASSERT(priv->ul_addr == a->local, ("%s: socket on %#x, local %#x",
+	    __func__, priv->ul_addr, a->local));
+	ul = g->local != priv->ul_addr;
+	so = NULL;
+	if (ul && (error = ngvpc_ul_prepare(priv, g->local, &so)) != 0) {
+		NGV_CTR(priv, commits_failed, 1);
+		return (error);
+	}
 	KASSERT(g->number > a->number, ("%s: generation %ju after %ju",
 	    __func__, (uintmax_t)g->number, (uintmax_t)a->number));
 	NG_MKRESPONSE(*rp, msg, sizeof(*r), M_WAITOK);
@@ -1135,6 +1152,15 @@ tx_commit(priv_p priv, struct ng_mesg *msg, struct ng_mesg **rp)
 	/* Publish: from here a new packet sees only g. */
 	atomic_store_rel_ptr((volatile uintptr_t *)&priv->active,
 	    (uintptr_t)g);
+	/*
+	 * Then g's socket, and the old one closes once the epoch has
+	 * passed.  A packet that sees g may still load the old socket in
+	 * between, or none: the new one is already bound to g's local, so
+	 * the address g names is held throughout, and a packet that finds
+	 * no socket drops (no_underlay).
+	 */
+	if (ul)
+		ngvpc_ul_publish(priv, so, g->local);
 	/* What g replaced dies with a, once no packet can hold a. */
 	a->garbage = tx->retire;
 	NET_EPOCH_CALL(gen_reclaim, &a->ectx);

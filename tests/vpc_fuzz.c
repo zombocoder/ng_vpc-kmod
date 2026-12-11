@@ -23,7 +23,7 @@
  *   vpc_fuzz_lf   (make vpc_fuzz_lf) libFuzzer with ASan and UBSan; the
  *                 target comes from VPC_FUZZ_TARGET in the environment.
  *
- * Targets: port, arp_reply, eif, ovl, vxlan, inner, tag.
+ * Targets: port, arp_reply, eif, ovl, vxlan, inner.
  */
 
 #include <sys/param.h>
@@ -293,29 +293,6 @@ fz_inner(const uint8_t *d, size_t n)
 	promise(s == get32(d + 26) && t == get32(d + 30), "inner: addrs");
 }
 
-/* tag: 4 bytes of the ksocket's node id, then the tag payload. */
-static void
-fz_tag(const uint8_t *d, size_t n)
-{
-	struct sockaddr_in sin;
-	ng_ID_t id;
-	int rc;
-
-	if (n < sizeof(id))
-		return;
-	memcpy(&id, d, sizeof(id));
-	rc = ngvpc_tag_check(d + sizeof(id), n - sizeof(id), id, &sin);
-	promise(rc == 0 || rc == NGVPC_E_BADTAG, "tag: rc");
-	if (rc != 0)
-		return;
-	promise(n - sizeof(id) >= sizeof(ng_ID_t) + sizeof(sin),
-	    "tag: length");
-	promise(sin.sin_family == AF_INET && sin.sin_len == sizeof(sin),
-	    "tag: sockaddr");
-	promise(memcmp(d + sizeof(id), &id, sizeof(id)) == 0, "tag: id");
-	promise(id != 0, "tag: id 0 never accepted");
-}
-
 static const struct target {
 	const char	*name;
 	fuzz_fn		*fn;
@@ -326,7 +303,6 @@ static const struct target {
 	{ "ovl",	fz_ovl },
 	{ "vxlan",	fz_vxlan },
 	{ "inner",	fz_inner },
-	{ "tag",	fz_tag },
 };
 
 static const struct target *
@@ -355,7 +331,7 @@ LLVMFuzzerInitialize(int *argc __unused, char ***argv __unused)
 	name = getenv("VPC_FUZZ_TARGET");
 	if (name == NULL)
 		errx(2, "set VPC_FUZZ_TARGET to one of port, arp_reply, eif, "
-		    "ovl, vxlan, inner, tag");
+		    "ovl, vxlan, inner");
 	lf_target = find_target(name);
 	return (0);
 }
@@ -458,8 +434,6 @@ seed(const struct target *t, int k, uint8_t *buf)
 	static const uint8_t gw_ip[4] = { 10, 20, 1, 1 };
 	static const uint8_t zero[4] = { 0, 0, 0, 0 };
 	static const uint8_t ones[4] = { 255, 255, 255, 255 };
-	struct sockaddr_in sin;
-	ng_ID_t id;
 	size_t n;
 
 	if (strcmp(t->name, "port") == 0) {
@@ -510,20 +484,6 @@ seed(const struct target *t, int k, uint8_t *buf)
 			n = NGVPC_VXLAN_HDR_LEN;
 		}
 		return (n + s_ipv4(buf + n, S_GW, gw_ip, S_IP, 1, 2));
-	}
-	if (strcmp(t->name, "tag") == 0) {
-		if (k != 0)
-			return (0);
-		id = 0x2a;
-		memset(&sin, 0, sizeof(sin));
-		sin.sin_len = sizeof(sin);
-		sin.sin_family = AF_INET;
-		sin.sin_port = htons(NG_VPC_VXLAN_PORT);
-		memcpy(&sin.sin_addr, S_IP, 4);
-		memcpy(buf, &id, sizeof(id));
-		memcpy(buf + sizeof(id), &id, sizeof(id));
-		memcpy(buf + 2 * sizeof(id), &sin, sizeof(sin));
-		return (2 * sizeof(id) + sizeof(sin));
 	}
 	return (0);
 }

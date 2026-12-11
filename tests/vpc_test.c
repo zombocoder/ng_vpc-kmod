@@ -20,13 +20,12 @@
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
+#include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
 #include <net/ethernet.h>
 #include <arpa/inet.h>
 
 #include <netgraph.h>
-#include <netgraph/ng_ksocket.h>
-#include <netgraph/ng_tag.h>
 #include <netgraph/ng_tee.h>
 
 #include <ifaddrs.h>
@@ -43,11 +42,12 @@
 #include "vpc_harness.h"
 
 /* The ABI's fixed values, spelled out rather than taken from the header. */
-#define	ABI_VERSION_1	1
+#define	ABI_VERSION_2	2
 #define	COOKIE_V1	1796774400U
 
 static int	lifecycle_config(struct vpc_ctx *c);
 static long long settle_inuse(void);
+static int	ov_net_up(void);
 
 /* NGM_NODEINFO of the test node. */
 static int
@@ -119,7 +119,7 @@ test_node_lifecycle(struct vpc_ctx *c)
 	ASSERT_OK(vpc_msg_resp(c, NGM_VPC_GETVERSION, NULL, 0, &v,
 	    sizeof(v)));
 	ASSERT_OK(vpc_hook(c, "p", "port-1"));
-	ASSERT_OK(vpc_hook(c, "k", NG_VPC_HOOK_KSOCK));
+	ASSERT_OK(vpc_hook(c, "o", "ovl-7"));
 	ASSERT_EQ(vpc_malloc_inuse("ng_vpc") > 0, 1);
 	/* A committed generation, and a transaction left open over it. */
 	if (lifecycle_config(c) != 0)
@@ -165,7 +165,7 @@ test_getversion(struct vpc_ctx *c)
 	memset(&v, 0xa5, sizeof(v));
 	ASSERT_OK(vpc_msg_resp(c, NGM_VPC_GETVERSION, NULL, 0, &v,
 	    sizeof(v)));
-	ASSERT_EQ(v.abi_version, ABI_VERSION_1);
+	ASSERT_EQ(v.abi_version, ABI_VERSION_2);
 	ASSERT_EQ(v.cookie, COOKIE_V1);
 	ASSERT_EQ(memchr(v.build_id, '\0', sizeof(v.build_id)) != NULL, 1);
 	ASSERT_EQ(v.build_id[0] != '\0', 1);
@@ -179,7 +179,7 @@ test_getversion(struct vpc_ctx *c)
 	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "getversion"));
 	ASSERT_SYS(NgAllocRecvAsciiMsg(c->cs, &reply, from));
 	ascii = (char *)reply->data;
-	ASSERT_EQ(strstr(ascii, "abi_version=1") != NULL, 1);
+	ASSERT_EQ(strstr(ascii, "abi_version=2") != NULL, 1);
 	ASSERT_EQ(strstr(ascii, "cookie=1796774400") != NULL, 1);
 	free(reply);
 	return (0);
@@ -189,13 +189,13 @@ static int
 test_hook_names(struct vpc_ctx *c)
 {
 	static const char *const good[] = {
-		"port-1", "pol-1", "fab-1", "eif-1", "ovl-7", "ksock",
+		"port-1", "pol-1", "fab-1", "eif-1", "ovl-7",
 		"port-4294967294",
 	};
 	static const char *const bad[] = {
-		/* the required refusals */
-		"port-0", "port-01", "port-4294967295", "port-x", "ksock2",
-		"foo",
+		/* the required refusals; ksock is gone since ABI 2 */
+		"port-0", "port-01", "port-4294967295", "port-x", "ksock",
+		"ksock2", "foo",
 		/* more of the parser's edges */
 		"port-", "pol-0", "ovl-0", "eif-007", "fab-4294967296",
 		"port-99999999999", "port-1x", "port- 1", "port-+1",
@@ -217,26 +217,25 @@ test_hook_names(struct vpc_ctx *c)
 		}
 	}
 	/*
-	 * A second ksock.  Netgraph refuses a duplicate hook name itself
-	 * (ng_con_nodes(): EEXIST) before the node's newhook runs, so the
-	 * node never sees it, and only one ksock hook can exist.  The same
-	 * holds for any name.
+	 * A second hook of a name.  Netgraph refuses a duplicate hook name
+	 * itself (ng_con_nodes(): EEXIST) before the node's newhook runs,
+	 * so the node never sees it.
 	 */
-	ASSERT_ERRNO(vpc_hook(c, "k2", NG_VPC_HOOK_KSOCK), EEXIST);
 	ASSERT_ERRNO(vpc_hook(c, "p2", "port-1"), EEXIST);
+	ASSERT_ERRNO(vpc_hook(c, "o2", "ovl-7"), EEXIST);
 
 	/* Only the good hooks exist; every refusal left nothing behind. */
 	ASSERT_EQ(node_hooks(c), (int)nitems(good));
 
-	/* Hooks come and go; the node and the ksock slot survive that. */
-	ASSERT_OK(vpc_unhook(c, "g5"));
-	ASSERT_OK(vpc_hook(c, "k3", NG_VPC_HOOK_KSOCK));
+	/* Hooks come and go; the node and the ovl- index survive that. */
+	ASSERT_OK(vpc_unhook(c, "g4"));
+	ASSERT_OK(vpc_hook(c, "o3", "ovl-7"));
 	for (i = 0; i < nitems(good); i++) {
 		snprintf(sh, sizeof(sh), "g%zu", i);
-		if (i != 5)
+		if (i != 4)
 			ASSERT_OK(vpc_unhook(c, sh));
 	}
-	ASSERT_OK(vpc_unhook(c, "k3"));
+	ASSERT_OK(vpc_unhook(c, "o3"));
 	ASSERT_EQ(node_hooks(c), 0);
 	return (0);
 }
@@ -259,8 +258,8 @@ test_constructor_refused_in_vnet_jail(struct vpc_ctx *c)
 	snprintf(jail, sizeof(jail), "vpctest%d", (int)getpid());
 	snprintf(cmd, sizeof(cmd), "jail -c name=%s vnet persist", jail);
 	ASSERT_EQ(system(cmd), 0);
-	snprintf(cmd, sizeof(cmd), "jexec %s ngctl mkpeer . %s x %s 2>&1",
-	    jail, NG_VPC_NODE_TYPE, NG_VPC_HOOK_KSOCK);
+	snprintf(cmd, sizeof(cmd), "jexec %s ngctl mkpeer . %s x %s1 2>&1",
+	    jail, NG_VPC_NODE_TYPE, NG_VPC_HOOK_PORT);
 	f = popen(cmd, "r");
 	n = 0;
 	if (f != NULL) {
@@ -296,8 +295,7 @@ test_unload_busy(struct vpc_ctx *c)
 /*
  * Nothing is configured, so nothing is forwarded: a frame on any hook is
  * dropped and counted.  port/pol/fab/eif name a port the active
- * generation lacks (no_port_config), ovl a VPC (unknown_vpc); on ksock
- * an untagged datagram is no_tag (the receive path's first check).
+ * generation lacks (no_port_config), ovl a VPC (unknown_vpc).
  */
 static int
 test_data_dropped_unconfigured(struct vpc_ctx *c)
@@ -307,7 +305,7 @@ test_data_dropped_unconfigured(struct vpc_ctx *c)
 		const char	*node;
 	} h[] = {
 		{ "p", "port-1" }, { "l", "pol-1" }, { "f", "fab-1" },
-		{ "e", "eif-1" }, { "o", "ovl-7" }, { "k", "ksock" },
+		{ "e", "eif-1" }, { "o", "ovl-7" },
 	};
 	struct ng_vpc_stats before, after;
 	uint8_t f[60], rbuf[VPC_MAXFRAME];
@@ -332,8 +330,7 @@ test_data_dropped_unconfigured(struct vpc_ctx *c)
 	ASSERT_OK(vpc_get_stats(c, &after));
 	ASSERT_EQ(after.no_port_config - before.no_port_config, 4);
 	ASSERT_EQ(after.unknown_vpc - before.unknown_vpc, 1);
-	ASSERT_EQ(after.no_tag - before.no_tag, 1);
-	ASSERT_EQ(after.ksock_tx_packets, 0);
+	ASSERT_EQ(after.underlay_tx_packets, 0);
 	return (0);
 }
 
@@ -1397,9 +1394,11 @@ test_setpeers_rejects_own_and_loopback(struct vpc_ctx *c)
 	union vpc_rawbuf u;
 	uint32_t a[3], n;
 
+	/* A committed local is bound (198.18.0.1:4789): it must exist. */
+	ASSERT_OK(ov_net_up());
 	ASSERT_OK(tx_begin(c, 0, 0, &b));
-	ASSERT_OK(set_local(c, b.tx_id, IP4(10, 98, 0, 1)));
-	a[0] = IP4(10, 98, 0, 1);
+	ASSERT_OK(set_local(c, b.tx_id, IP4(198, 18, 0, 1)));
+	a[0] = IP4(198, 18, 0, 1);
 	ASSERT_ERRNO(set_peers(c, b.tx_id, a, 1), EINVAL);
 	a[0] = IP4(127, 0, 0, 5);
 	ASSERT_ERRNO(set_peers(c, b.tx_id, a, 1), EINVAL);
@@ -1422,7 +1421,7 @@ test_setpeers_rejects_own_and_loopback(struct vpc_ctx *c)
 	ASSERT_EQ((pin[0].addr == a[0] && pin[1].addr == a[1]) ||
 	    (pin[0].addr == a[1] && pin[1].addr == a[0]), 1);
 	ASSERT_OK(get_config(c, NG_VPC_CFG_NONE, 0, 0, &u, NULL));
-	ASSERT_EQ(CFG_RESP(&u)->local, IP4(10, 98, 0, 1));
+	ASSERT_EQ(CFG_RESP(&u)->local, IP4(198, 18, 0, 1));
 
 	/* TX_SETPEERS replaces the set whole, down to empty. */
 	ASSERT_OK(tx_begin(c, 0, 0, &b));
@@ -2397,9 +2396,11 @@ load_all(struct vpc_ctx *c, uint64_t txid, struct ng_vpc_map *m,
 {
 	uint32_t a[2];
 
+	/* A committed local is bound (198.18.0.1:4789): it must exist. */
+	ASSERT_OK(ov_net_up());
 	a[0] = IP4(10, 98, 0, 2);
 	a[1] = IP4(10, 98, 0, 3);
-	ASSERT_OK(set_local(c, txid, IP4(10, 98, 0, 1)));
+	ASSERT_OK(set_local(c, txid, IP4(198, 18, 0, 1)));
 	ASSERT_OK(set_peers(c, txid, a, 2));
 	ASSERT_OK(set_vpc(c, txid, 7, 700));
 	ASSERT_OK(set_vpc(c, txid, 8, 800));
@@ -3895,37 +3896,40 @@ test_hook_gone_window(struct vpc_ctx *c)
 	return (rc);
 }
 
-/* ---- Overlay: ovl- and ksock (spec sections 6.1, 6.3 and 6.4) ------- */
+/* ---- Overlay: ovl- and the underlay socket (spec 6.1, 6.3, 6.4) --- */
 
 /*
- * A real ng_ksocket (inet/dgram/udp) on ksock, bound to OV_KS:4789, and
- * userland UDP sockets on aliases of lo0: a receiver standing for the
- * mapped VTEP, and senders that bind any source address (IP_BINDANY),
- * standing for peers, strangers, the host itself and loopback.  The
- * aliases are added once, if missing, and removed at exit.
+ * The node's own UDP socket, which a commit binds to local:4789
+ * (OV_LOCAL, an alias of lo0), and userland UDP sockets on aliases of
+ * lo0: a receiver standing for the mapped VTEP, and senders that bind
+ * any source address (IP_BINDANY), standing for peers, strangers, the
+ * host itself and loopback.  The aliases are added once, if missing,
+ * and removed at exit.
  *
- * Extra nodes (tees, tag nodes, TCP ksockets), extra sockets and a
- * second vpc node are recorded in ov and removed by ov_cleanup() after
- * the case, whether it passed or not.  No socket hook is removed while
- * anything sends on it (observed once to panic; see disconnect_race).
+ * Extra nodes, extra sockets and a second vpc node are recorded in ov
+ * and removed by ov_cleanup() after the case, whether it passed or not.
+ * No socket hook is removed while anything sends on it (observed once
+ * to panic; see disconnect_race).
+ *
+ * Until the receive and send paths are ported to the underlay socket
+ * (Tasks 3 and 4 of the v0.2.0 plan), their cases are kept below under
+ * #if 0, each naming the task that ports it.
  */
 #define	OV_VPC		7
 #define	OV_VNI		7
 #define	OV_PORT		NG_VPC_VXLAN_PORT
-#define	OV_KS		IP4(127, 0, 0, 2)	/* the ksocket under test */
 #define	OV_LOCAL	IP4(198, 18, 0, 1)	/* the host's own address */
 #define	OV_PEER		IP4(198, 18, 0, 2)	/* a peer with a binding */
 #define	OV_STRANGER	IP4(198, 18, 0, 3)	/* not a peer */
 #define	OV_PEER2	IP4(198, 18, 0, 4)	/* a peer without bindings */
+#define	OV_LOCAL2	IP4(198, 18, 0, 5)	/* another own address */
 #define	OV_VTEP		IP4(198, 18, 0, 9)	/* the mapped VTEP */
+#define	OV_ABSENT	IP4(203, 0, 113, 77)	/* on no interface */
 #define	OV_HERE		PP_IP			/* 10.20.1.11, local guest */
 #define	OV_THERE	PP_PEERIP		/* 10.20.2.5, behind OV_PEER */
-#define	OV_TCP_EOF	47891
-/* ng_ksocket.h has the tag type only for the kernel; its ABI value. */
-#define	NG_KSOCKET_TAG_SOCKADDR_	1
 
 static const char *const ov_aliases[] = {
-	"127.0.0.2", "198.18.0.1", "198.18.0.2", "198.18.0.3", "198.18.0.4",
+	"198.18.0.1", "198.18.0.2", "198.18.0.3", "198.18.0.4", "198.18.0.5",
 	"198.18.0.9",
 };
 /* mk_vpc(): the gateway, and VPC 7's and 8's overlay eiface MACs. */
@@ -3949,7 +3953,6 @@ static struct {
 	int		net_up;
 } ov;
 
-static const char *ov_ks_path(struct vpc_ctx *c);
 
 static int
 ov_fd(int fd)
@@ -3960,6 +3963,7 @@ ov_fd(int fd)
 	return (fd);
 }
 
+#if 0	/* Task 4: gen_atomic_under_load names its nodes with it */
 /* Remove node path after the case. */
 static void
 ov_node(const char *fmt, ...) __printflike(1, 2);
@@ -3974,6 +3978,7 @@ ov_node(const char *fmt, ...)
 	vsnprintf(ov.node[ov.nnode++], NG_PATHSIZ, fmt, ap);
 	va_end(ap);
 }
+#endif
 
 static void
 ov_cleanup(struct vpc_ctx *c)
@@ -4059,25 +4064,6 @@ ov_sin(struct sockaddr_in *s, uint32_t addr, uint16_t port)
 	s->sin_addr.s_addr = addr;
 }
 
-/* A ksocket of kind ("inet/dgram/udp") on hook of node, bound to addr. */
-static int
-ov_ksocket(struct vpc_ctx *c, const char *node, const char *hook,
-    const char *kind, uint32_t addr, uint16_t port)
-{
-	struct sockaddr_in sin;
-	char p[NG_PATHSIZ];
-
-	if (NgSendAsciiMsg(c->cs, node, "mkpeer { type=\"ksocket\" "
-	    "ourhook=\"%s\" peerhook=\"%s\" }", hook, kind) < 0)
-		return (-1);
-	snprintf(p, sizeof(p), "%s%s", node, hook);
-	ov_sin(&sin, addr, port);
-	if (NgSendMsg(c->cs, p, NGM_KSOCKET_COOKIE, NGM_KSOCKET_BIND, &sin,
-	    sizeof(sin)) < 0)
-		return (-1);
-	return (0);
-}
-
 /* The UDP receiver at addr:4789. */
 static int
 ov_rx_open(uint32_t addr)
@@ -4108,7 +4094,7 @@ ov_rx_recv(int fd, void *buf, size_t len, int ms, struct sockaddr_in *from)
 	return (recvfrom(fd, buf, len, 0, (struct sockaddr *)from, &fl));
 }
 
-/* One datagram to the ksocket under test, from src:sport. */
+/* One datagram to the underlay socket (OV_LOCAL:4789), from src:sport. */
 static int
 ov_udp_send(uint32_t src, uint16_t sport, const void *p, size_t len)
 {
@@ -4122,7 +4108,7 @@ ov_udp_send(uint32_t src, uint16_t sport, const void *p, size_t len)
 	    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) < 0 ||
 	    bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
 		goto out;
-	ov_sin(&sin, OV_KS, OV_PORT);
+	ov_sin(&sin, OV_LOCAL, OV_PORT);
 	if (sendto(fd, p, len, 0, (struct sockaddr *)&sin, sizeof(sin)) !=
 	    (ssize_t)len)
 		goto out;
@@ -4156,9 +4142,10 @@ ov_rx_inner(uint8_t *b, size_t len, uint32_t src)
 /*
  * VPC 7 (VNI 7) with the host's address, peers OV_PEER and OV_PEER2,
  * one mapping (7, OV_THERE) -> OV_VTEP and one binding (OV_PEER, 7,
- * OV_THERE); ovl-7 on "o" and a UDP ksocket on ksock.
+ * OV_THERE); ovl-7 on "o".  The commit binds the underlay socket to
+ * OV_LOCAL:4789.
  */
-#define	OV_NOKS		0x01	/* nothing on ksock */
+#define	OV_NOLOCAL	0x01	/* local 0: no underlay socket */
 #define	OV_NOO		0x02	/* ovl-7 unconnected */
 #define	OV_VPC8		0x04	/* VPC 8, VNI 8, ovl-8 on "o8" */
 #define	OV_BIND8	0x08	/* and the binding (OV_PEER, 8, OV_THERE) */
@@ -4176,7 +4163,8 @@ ov_setup(struct vpc_ctx *c, int flags)
 	ASSERT_OK(set_vpc(c, b.tx_id, OV_VPC, OV_VNI));
 	if ((flags & OV_VPC8) != 0)
 		ASSERT_OK(set_vpc(c, b.tx_id, 8, 8));
-	ASSERT_OK(set_local(c, b.tx_id, OV_LOCAL));
+	if ((flags & OV_NOLOCAL) == 0)
+		ASSERT_OK(set_local(c, b.tx_id, OV_LOCAL));
 	ASSERT_OK(set_peers(c, b.tx_id, peers, 2));
 	memset(&mp, 0, sizeof(mp));
 	mp.vpc_id = OV_VPC;
@@ -4195,9 +4183,6 @@ ov_setup(struct vpc_ctx *c, int flags)
 		ASSERT_OK(vpc_hook(c, "o", "ovl-7"));
 	if ((flags & OV_VPC8) != 0)
 		ASSERT_OK(vpc_hook(c, "o8", "ovl-8"));
-	if ((flags & OV_NOKS) == 0)
-		ASSERT_OK(ov_ksocket(c, c->path, NG_VPC_HOOK_KSOCK,
-		    "inet/dgram/udp", OV_KS, OV_PORT));
 	return (0);
 }
 
@@ -4254,8 +4239,8 @@ ov_vctr(struct vpc_ctx *c, uint32_t vpc, int idx)
 
 /* The node counters the receive path counts drops in. */
 #define	OV_RX_DROPS(s)							\
-	((s).no_tag + (s).bad_tag + (s).peer_unknown + (s).not_vxlan +	\
-	 (s).unknown_vni + (s).binding_miss)
+	((s).peer_unknown + (s).not_vxlan + (s).unknown_vni +		\
+	 (s).binding_miss)
 
 /* Nothing reaches the VTEP receiver fd within ms. */
 #define	ASSERT_NO_DGRAM(fd, ms) do {					\
@@ -4271,6 +4256,7 @@ ov_vctr(struct vpc_ctx *c, uint32_t vpc, int idx)
 	}								\
 } while (0)
 
+#if 0	/* Task 4: the send path through ip_output */
 static int
 test_ovl_send_encap(struct vpc_ctx *c)
 {
@@ -4304,6 +4290,7 @@ test_ovl_send_encap(struct vpc_ctx *c)
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_rx_bytes)), len);
 	return (0);
 }
+#endif
 
 static int
 test_ovl_map_miss(struct vpc_ctx *c)
@@ -4323,10 +4310,11 @@ test_ovl_map_miss(struct vpc_ctx *c)
 	ASSERT_NONE(c, 50);
 	ASSERT_OK(vpc_get_stats(c, &s1));
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(map_miss)), 1);
-	ASSERT_EQ(s1.ksock_tx_packets - s0.ksock_tx_packets, 0);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 0);
 	return (0);
 }
 
+#if 0	/* Task 4: the send path through ip_output */
 static int
 test_ovl_oversize(struct vpc_ctx *c)
 {
@@ -4357,6 +4345,7 @@ test_ovl_oversize(struct vpc_ctx *c)
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(map_miss)), 0);
 	return (0);
 }
+#endif
 
 /* The router's ARP on ovl-: any target answered with the gateway MAC. */
 static int
@@ -4399,10 +4388,11 @@ test_ovl_arp_any(struct vpc_ctx *c)
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(vpc_arp_answered)), 2);
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(vpc_arp_self_unanswered)), 1);
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_tx_packets)), 2);
-	ASSERT_EQ(s1.ksock_tx_packets - s0.ksock_tx_packets, 0);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 0);
 	return (0);
 }
 
+#if 0	/* Task 3: the receive path through the tunnelling callback */
 static int
 test_rx_ok(struct vpc_ctx *c)
 {
@@ -4641,20 +4631,21 @@ test_rx_no_ovl_hook(struct vpc_ctx *c)
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_tx_packets)), 0);
 	return (0);
 }
+#endif
 
 /*
- * A mapped frame on ovl-7 with nothing on ksock: no_ksock, nothing
- * sent anywhere.
+ * A mapped frame on ovl-7 while local is 0, so the node has no underlay
+ * socket: no_underlay, nothing sent anywhere.
  */
 static int
-test_ovl_no_ksock(struct vpc_ctx *c)
+test_ovl_no_underlay(struct vpc_ctx *c)
 {
 	uint8_t f[VPC_MAXFRAME];
 	struct ng_vpc_stats s0, s1;
 	size_t len;
 	int fd;
 
-	if (ov_setup(c, OV_NOKS) != 0)
+	if (ov_setup(c, OV_NOLOCAL) != 0)
 		return (1);
 	ASSERT_SYS(fd = ov_rx_open(OV_VTEP));
 	ASSERT_OK(vpc_get_stats(c, &s0));
@@ -4663,13 +4654,15 @@ test_ovl_no_ksock(struct vpc_ctx *c)
 	ASSERT_NO_DGRAM(fd, 300);
 	ASSERT_NONE(c, 50);
 	ASSERT_OK(vpc_get_stats(c, &s1));
-	ASSERT_EQ(s1.no_ksock - s0.no_ksock, 1);
-	ASSERT_EQ(s1.ksock_tx_packets - s0.ksock_tx_packets, 0);
+	ASSERT_EQ(s1.no_underlay - s0.no_underlay, 1);
+	ASSERT_EQ(s1.underlay_tx_packets - s0.underlay_tx_packets, 0);
+	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(ovl_rx_packets)), 1);
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(map_miss)), 0);
 	ASSERT_EQ(ov_vctr(c, OV_VPC, VC(oversize)), 0);
 	return (0);
 }
 
+#if 0	/* Task 3: the receive path through the tunnelling callback */
 static int
 test_rx_own_addr_and_loopback(struct vpc_ctx *c)
 {
@@ -4685,53 +4678,9 @@ test_rx_own_addr_and_loopback(struct vpc_ctx *c)
 		return (1);
 	return (0);
 }
+#endif
 
-static int
-test_rx_no_tag(struct vpc_ctx *c)
-{
-	uint8_t in[VPC_MAXFRAME], d[VPC_MAXFRAME];
-	struct ng_vpc_stats s0, s1;
-	size_t dlen;
-
-	if (ov_setup(c, OV_NOKS) != 0)
-		return (1);
-	ASSERT_OK(vpc_hook(c, "k", NG_VPC_HOOK_KSOCK));
-	ASSERT_OK(vpc_get_stats(c, &s0));
-	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ov_rx_inner(in, 100, OV_THERE));
-	ASSERT_OK(vpc_send(c, "k", d, dlen));
-	ASSERT_NONE(c, 300);
-	ASSERT_OK(vpc_get_stats(c, &s1));
-	ASSERT_EQ(s1.no_tag - s0.no_tag, 1);
-	ASSERT_EQ(OV_RX_DROPS(s1) - OV_RX_DROPS(s0), 1);
-	return (0);
-}
-
-/*
- * A real ksocket's tag names the ksocket; a tee between it and ksock
- * makes the tee ksock's peer, so the tag's id is foreign.
- */
-static int
-test_rx_foreign_tag_id(struct vpc_ctx *c)
-{
-	uint8_t in[VPC_MAXFRAME], d[VPC_MAXFRAME];
-	char tee[NG_PATHSIZ];
-	size_t dlen;
-
-	if (ov_setup(c, OV_NOKS) != 0)
-		return (1);
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "mkpeer { type=\"tee\" "
-	    "ourhook=\"%s\" peerhook=\"right\" }", NG_VPC_HOOK_KSOCK));
-	snprintf(tee, sizeof(tee), "%s_tee", c->node);
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, ov_ks_path(c), "name { name=\"%s\" }",
-	    tee));
-	ov_node("%s:", tee);
-	strlcat(tee, ":", sizeof(tee));
-	ASSERT_OK(ov_ksocket(c, tee, "left", "inet/dgram/udp", OV_KS,
-	    OV_PORT));
-	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ov_rx_inner(in, 100, OV_THERE));
-	return (ov_rx_dropped(c, OV_PEER, 0, d, dlen, NCO(bad_tag)));
-}
-
+#if 0	/* Task 4: gen_atomic_under_load sorts by these */
 /* The path of the node on the test node's ksock hook. */
 static const char *
 ov_ks_path(struct vpc_ctx *c)
@@ -4740,80 +4689,6 @@ ov_ks_path(struct vpc_ctx *c)
 
 	snprintf(p, sizeof(p), "%s%s", c->path, NG_VPC_HOOK_KSOCK);
 	return (p);
-}
-
-/* The node id of the node at path. */
-static int
-ov_node_id(struct vpc_ctx *c, const char *path, uint32_t *id)
-{
-	union {
-		struct ng_mesg	m;
-		u_char		buf[sizeof(struct ng_mesg) +
-				    sizeof(struct nodeinfo)];
-	} u;
-	int token;
-
-	token = NgSendMsg(c->cs, path, NGM_GENERIC_COOKIE, NGM_NODEINFO,
-	    NULL, 0);
-	if (token < 0)
-		return (-1);
-	do {
-		if (NgRecvMsg(c->cs, &u.m, sizeof(u), NULL) < 0)
-			return (-1);
-	} while ((int)u.m.header.token != token);
-	*id = ((struct nodeinfo *)(void *)u.m.data)->id;
-	return (0);
-}
-
-/*
- * An ng_tag node on ksock: frames into its "in" hook leave by "out"
- * into ksock with the tag set by ov_tag_set().  in connects to the
- * socket's hook "t", or nothing (insock NULL).
- */
-static int
-ov_tag_node(struct vpc_ctx *c, const char *insock, char *path, size_t plen)
-{
-
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "mkpeer { type=\"tag\" "
-	    "ourhook=\"%s\" peerhook=\"out\" }", NG_VPC_HOOK_KSOCK));
-	snprintf(path, plen, "%s_tag", c->node);
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, ov_ks_path(c), "name { name=\"%s\" }",
-	    path));
-	strlcat(path, ":", plen);
-	ov_node("%s", path);
-	if (insock != NULL)
-		ASSERT_SYS(NgSendAsciiMsg(c->cs, ".:", "connect { path=\"%s\" "
-		    "ourhook=\"%s\" peerhook=\"in\" }", path, insock));
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, path, "sethookin { thisHook=\"in\" "
-	    "ifNotMatch=\"out\" }"));
-	return (0);
-}
-
-/* Tag every frame leaving "out" with (type, data of len). */
-static int
-ov_tag_set(struct vpc_ctx *c, const char *path, uint16_t type,
-    const void *data, uint16_t len)
-{
-	union {
-		struct ng_tag_hookout	h;
-		u_char			buf[sizeof(struct ng_tag_hookout) +
-					    64];
-	} u;
-
-	if (len > 64) {
-		errno = E2BIG;
-		return (-1);
-	}
-	memset(&u, 0, sizeof(u));
-	strlcpy(u.h.thisHook, "out", sizeof(u.h.thisHook));
-	u.h.tag_cookie = NGM_KSOCKET_COOKIE;
-	u.h.tag_id = type;
-	u.h.tag_len = len;
-	memcpy(u.h.tag_data, data, len);
-	if (NgSendMsg(c->cs, path, NGM_TAG_COOKIE, NGM_TAG_SET_HOOKOUT, &u,
-	    sizeof(u.h) + len) < 0)
-		return (-1);
-	return (0);
 }
 
 /* A sockaddr tag payload: the id, then a sockaddr_in for addr:4789. */
@@ -4827,140 +4702,9 @@ ov_tagdata(uint8_t *b, uint32_t id, uint32_t addr)
 	memcpy(b + sizeof(id), &sin, sizeof(sin));
 	return ((uint16_t)(sizeof(id) + sizeof(sin)));
 }
+#endif
 
-/*
- * Every shape of a wrong sockaddr tag is bad_tag; a tag of another type
- * is no tag at all.  The tag node stands in for the ksocket and its id
- * in the tag is the right one, so the correct tag is delivered.
- */
-static int
-test_rx_bad_tag_shapes(struct vpc_ctx *c)
-{
-	uint8_t in[VPC_MAXFRAME], d[VPC_MAXFRAME], r[VPC_MAXFRAME], t[64];
-	struct ng_vpc_stats s0, s1;
-	char tag[NG_PATHSIZ];
-	uint32_t id;
-	uint16_t tl;
-	size_t dlen;
-	int n;
-
-	if (ov_setup(c, OV_NOKS) != 0)
-		return (1);
-	if (ov_tag_node(c, "t", tag, sizeof(tag)) != 0)
-		return (1);
-	ASSERT_OK(ov_node_id(c, tag, &id));
-	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ov_rx_inner(in, 100, OV_THERE));
-
-	/* Right: delivered. */
-	tl = ov_tagdata(t, id, OV_PEER);
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	ASSERT_RECV(c, "o", r, &n);
-
-	ASSERT_OK(vpc_get_stats(c, &s0));
-	/* Another node's id, and id 0 (any ksocket, on send only). */
-	tl = ov_tagdata(t, id + 1, OV_PEER);
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	tl = ov_tagdata(t, 0, OV_PEER);
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	/* Not AF_INET; sa_len wrong; too short for a sockaddr_in. */
-	tl = ov_tagdata(t, id, OV_PEER);
-	t[sizeof(id) + 1] = AF_INET6;
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	tl = ov_tagdata(t, id, OV_PEER);
-	t[sizeof(id)] = 0;
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	tl = ov_tagdata(t, id, OV_PEER);
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t,
-	    sizeof(id) + 8));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	/* The ksocket cookie, another tag type: no sockaddr tag. */
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_ + 1, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	ASSERT_NONE(c, 300);
-	ASSERT_OK(vpc_get_stats(c, &s1));
-	ASSERT_EQ(s1.bad_tag - s0.bad_tag, 5);
-	ASSERT_EQ(s1.no_tag - s0.no_tag, 1);
-	ASSERT_EQ(OV_RX_DROPS(s1) - OV_RX_DROPS(s0), 6);
-	return (0);
-}
-
-/* A TCP listener at OV_KS:port, accepting into a userland socket. */
-static int
-ov_tcp_listen(uint16_t port)
-{
-	struct sockaddr_in sin;
-	int fd, on = 1;
-
-	fd = ov_fd(socket(AF_INET, SOCK_STREAM, 0));
-	if (fd < 0)
-		return (-1);
-	ov_sin(&sin, OV_KS, port);
-	if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0 ||
-	    bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0 ||
-	    listen(fd, 4) < 0)
-		return (-1);
-	return (fd);
-}
-
-static int
-ov_accept(int lfd, int ms)
-{
-	struct pollfd pfd = { .fd = lfd, .events = POLLIN };
-
-	if (poll(&pfd, 1, ms) != 1)
-		return (-1);
-	return (ov_fd(accept(lfd, NULL, NULL)));
-}
-
-/*
- * The ksocket's EOF marker: a TCP ksocket on ksock whose peer closes
- * the connection sends a zero-length frame.  It is counted apart from
- * every attack counter.
- */
-static int
-test_rx_zero_len_eof(struct vpc_ctx *c)
-{
-	struct ng_vpc_stats s0, s1;
-	struct sockaddr_in sin;
-	char ks[NG_PATHSIZ];
-	int i, lfd, afd;
-
-	if (ov_setup(c, OV_NOKS) != 0)
-		return (1);
-	ASSERT_SYS(lfd = ov_tcp_listen(OV_TCP_EOF));
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "mkpeer { type=\"ksocket\" "
-	    "ourhook=\"%s\" peerhook=\"inet/stream/tcp\" }",
-	    NG_VPC_HOOK_KSOCK));
-	snprintf(ks, sizeof(ks), "%s%s", c->path, NG_VPC_HOOK_KSOCK);
-	ov_sin(&sin, OV_KS, OV_TCP_EOF);
-	/* EINPROGRESS: the reply follows once connected. */
-	if (NgSendMsg(c->cs, ks, NGM_KSOCKET_COOKIE, NGM_KSOCKET_CONNECT,
-	    &sin, sizeof(sin)) < 0 && errno != EINPROGRESS) {
-		printf("    FAIL: ksocket connect: errno %d\n", errno);
-		return (1);
-	}
-	ASSERT_SYS(afd = ov_accept(lfd, 2000));
-	usleep(100000);
-	ASSERT_OK(vpc_get_stats(c, &s0));
-	shutdown(afd, SHUT_RDWR);
-	for (i = 0; i < 40; i++) {
-		usleep(50000);
-		ASSERT_OK(vpc_get_stats(c, &s1));
-		if (s1.zero_len_eof != s0.zero_len_eof)
-			break;
-	}
-	ASSERT_NONE(c, 100);
-	ASSERT_OK(vpc_get_stats(c, &s1));
-	ASSERT_EQ(s1.zero_len_eof - s0.zero_len_eof, 1);
-	ASSERT_EQ(OV_RX_DROPS(s1) - OV_RX_DROPS(s0), 0);
-	return (0);
-}
-
+#if 0	/* Task 3: the receive path through the tunnelling callback */
 /* Nothing received ever leaves by ksock, mapped destination or not. */
 static int
 test_rx_no_transit(struct vpc_ctx *c)
@@ -4999,7 +4743,9 @@ test_rx_no_transit(struct vpc_ctx *c)
 	ASSERT_EQ(s1.ksock_rx_packets - s0.ksock_rx_packets, 2);
 	return (0);
 }
+#endif
 
+#if 0	/* Task 4: both paths, the send half needs ip_output */
 /*
  * Both paths with the inner frame in a chain of three mbufs.  A socket
  * copies anything over a page into page-sized clusters
@@ -5049,7 +4795,9 @@ test_chained_mbufs(struct vpc_ctx *c)
 	ASSERT_NO_DGRAM(fd, 100);
 	return (0);
 }
+#endif
 
+#if 0	/* Task 4: both paths between two nodes */
 /*
  * Two nodes, two "hosts" in one VM: A at OV_LOCAL, B at OV_PEER, each
  * with its own UDP ksocket, VPC 7 on both; a frame each way.
@@ -5125,9 +4873,10 @@ test_ovl_two_nodes(struct vpc_ctx *c)
 	ASSERT_NONE(c2, 50);
 	return (0);
 }
+#endif
 
 /*
- * ovl- and ksock hooks come and go, on a second node, without leaking
+ * ovl- hooks come and go, on a second node, without leaking
  * the hook index or a hook's private data once that node is gone.
  */
 static int
@@ -5148,7 +4897,6 @@ test_ovl_hooks_no_leak(struct vpc_ctx *c)
 			snprintf(nh, sizeof(nh), "ovl-%d", (i * 37) % 97 + 1);
 			ASSERT_OK(vpc_hook(c2, sh, nh));
 		}
-		ASSERT_OK(vpc_hook(c2, "k", NG_VPC_HOOK_KSOCK));
 		for (i = 1; i <= 64; i += 2) {
 			snprintf(sh, sizeof(sh), "h%d", i);
 			ASSERT_OK(vpc_unhook(c2, sh));
@@ -5163,7 +4911,6 @@ test_ovl_hooks_no_leak(struct vpc_ctx *c)
 			snprintf(sh, sizeof(sh), "h%d", i);
 			ASSERT_OK(vpc_unhook(c2, sh));
 		}
-		ASSERT_OK(vpc_unhook(c2, "k"));
 	}
 	/* Half the hooks still connected: shutdown takes them. */
 	vpc_teardown(c2);
@@ -5171,6 +4918,292 @@ test_ovl_hooks_no_leak(struct vpc_ctx *c)
 	after = settle_inuse();
 	ASSERT_EQ(after, before);
 	(void)c;
+	return (0);
+}
+
+/* ---- The underlay socket: it follows the generation's local ------- */
+
+/*
+ * A userland bind of addr:4789 without SO_REUSEADDR or SO_REUSEPORT: 0
+ * if the port is free there, else bind's errno (EADDRINUSE while the
+ * node's socket holds it).  The node's socket is a kernel socket with no
+ * file, so this is how a test sees it.
+ */
+static int
+ul_bind_errno(uint32_t addr)
+{
+	struct sockaddr_in sin;
+	int fd, rc;
+
+	if ((fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
+		return (errno);
+	ov_sin(&sin, addr, OV_PORT);
+	rc = bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0 ? errno : 0;
+	close(fd);
+	return (rc);
+}
+
+/* ul_bind_errno(addr) once it equals want, within 2 s; else the last. */
+static int
+ul_bind_wait(uint32_t addr, int want)
+{
+	int i, rc;
+
+	for (i = 0; i < 40; i++) {
+		if ((rc = ul_bind_errno(addr)) == want)
+			break;
+		usleep(50000);
+	}
+	return (rc);
+}
+
+/*
+ * One commit that sets local to addr over the active generation.  On
+ * failure the transaction is aborted and errno is the commit's.
+ */
+static int
+ul_commit_local(struct vpc_ctx *c, uint32_t addr)
+{
+	struct ng_vpc_tx_begin_resp b;
+	int err;
+
+	if (tx_begin(c, 0, 0, &b) != 0)
+		return (-1);
+	if (set_local(c, b.tx_id, addr) == 0 &&
+	    tx_commit(c, b.tx_id, b.active_generation, 0, NULL) == 0)
+		return (0);
+	err = errno;
+	(void)tx_abort(c, b.tx_id);
+	errno = err;
+	return (-1);
+}
+
+/*
+ * One datagram of len bytes of UDP payload from OV_PEER to the underlay
+ * socket, and the node's stats once underlay_rx_packets has moved past
+ * s0's (within 2 s; loopback delivers through the netisr).
+ */
+static int
+ul_rx_one(struct vpc_ctx *c, size_t len, const struct ng_vpc_stats *s0,
+    struct ng_vpc_stats *s1)
+{
+	uint8_t d[VPC_MAXFRAME];
+	int i;
+
+	memset(d, 0x5a, len);
+	if (ov_udp_send(OV_PEER, 0, d, len) != 0)
+		return (-1);
+	for (i = 0; i < 40; i++) {
+		if (vpc_get_stats(c, s1) != 0)
+			return (-1);
+		if (s1->underlay_rx_packets != s0->underlay_rx_packets)
+			break;
+		usleep(50000);
+	}
+	return (0);
+}
+
+/* A commit with local opens the socket: userland cannot bind there. */
+static int
+test_ul_open_on_commit(struct vpc_ctx *c)
+{
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), 0);
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	return (0);
+}
+
+/*
+ * A commit that leaves local as it is leaves the socket alone: still
+ * bound, and still receiving.
+ */
+static int
+test_ul_unchanged_local_noop(struct vpc_ctx *c)
+{
+	struct ng_vpc_tx_begin_resp b;
+	struct ng_vpc_stats s0, s1, s2;
+	uint32_t peer = OV_PEER;
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_OK(ul_rx_one(c, 64, &s0, &s1));
+	ASSERT_EQ(s1.underlay_rx_packets - s0.underlay_rx_packets, 1);
+	/* Another change, local untouched. */
+	ASSERT_OK(tx_begin(c, 0, 0, &b));
+	ASSERT_OK(set_peers(c, b.tx_id, &peer, 1));
+	ASSERT_OK(tx_commit(c, b.tx_id, b.active_generation, 0, NULL));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	ASSERT_OK(ul_rx_one(c, 64, &s1, &s2));
+	ASSERT_EQ(s2.underlay_rx_packets - s0.underlay_rx_packets, 2);
+	ASSERT_EQ(s2.commits - s0.commits, 1);
+	ASSERT_EQ(s2.commits_failed - s0.commits_failed, 0);
+	return (0);
+}
+
+/* A new local moves the socket: the old address is free, the new held. */
+static int
+test_ul_rebind(struct vpc_ctx *c)
+{
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL2), 0);
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL2));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), 0);
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL2), EADDRINUSE);
+	return (0);
+}
+
+/*
+ * A local the socket cannot bind fails the commit and changes nothing:
+ * an address on no interface (EADDRNOTAVAIL), and one whose port 4789
+ * userland holds (EADDRINUSE).  The old socket stays bound, the
+ * generation and its local stay.
+ */
+static int
+test_ul_rebind_absent_addr(struct vpc_ctx *c)
+{
+	struct ng_vpc_stats s0, s1;
+	struct sockaddr_in sin;
+	union vpc_rawbuf u;
+	uint64_t gen;
+	int fd;
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_OK(get_config(c, NG_VPC_CFG_NONE, 0, 0, &u, NULL));
+	gen = CFG_RESP(&u)->generation;
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_ERRNO(ul_commit_local(c, OV_ABSENT), EADDRNOTAVAIL);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.commits_failed - s0.commits_failed, 1);
+	ASSERT_EQ(s1.commits - s0.commits, 0);
+	ASSERT_OK(get_config(c, NG_VPC_CFG_NONE, 0, 0, &u, NULL));
+	ASSERT_EQ(CFG_RESP(&u)->local, OV_LOCAL);
+	ASSERT_EQ(CFG_RESP(&u)->generation, gen);
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+
+	/* Busy: userland holds OV_LOCAL2:4789. */
+	ASSERT_SYS(fd = ov_fd(socket(AF_INET, SOCK_DGRAM, 0)));
+	ov_sin(&sin, OV_LOCAL2, OV_PORT);
+	ASSERT_SYS(bind(fd, (struct sockaddr *)&sin, sizeof(sin)));
+	ASSERT_ERRNO(ul_commit_local(c, OV_LOCAL2), EADDRINUSE);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.commits_failed - s0.commits_failed, 2);
+	ASSERT_OK(get_config(c, NG_VPC_CFG_NONE, 0, 0, &u, NULL));
+	ASSERT_EQ(CFG_RESP(&u)->local, OV_LOCAL);
+	ASSERT_EQ(CFG_RESP(&u)->generation, gen);
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	return (0);
+}
+
+/* local 0 closes the socket. */
+static int
+test_ul_close_on_zero(struct vpc_ctx *c)
+{
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	ASSERT_OK(ul_commit_local(c, 0));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), 0);
+	return (0);
+}
+
+/* Node shutdown closes the socket. */
+static int
+test_ul_close_on_shutdown(struct vpc_ctx *c)
+{
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_EQ(ul_bind_errno(OV_LOCAL), EADDRINUSE);
+	vpc_teardown(c);
+	ASSERT_EQ(ul_bind_wait(OV_LOCAL, 0), 0);
+	return (0);
+}
+
+/* A datagram at the socket: one packet, its UDP payload in bytes. */
+static int
+test_ul_counts_rx(struct vpc_ctx *c)
+{
+	struct ng_vpc_stats s0, s1;
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_OK(ul_rx_one(c, 100, &s0, &s1));
+	ASSERT_EQ(s1.underlay_rx_packets - s0.underlay_rx_packets, 1);
+	ASSERT_EQ(s1.underlay_rx_bytes - s0.underlay_rx_bytes, 100);
+	ASSERT_NONE(c, 100);
+	return (0);
+}
+
+/* The Internet checksum of the n (even) bytes at p, as stored. */
+static uint16_t
+ul_cksum(const uint8_t *p, size_t n)
+{
+	uint32_t sum;
+	size_t i;
+
+	for (sum = 0, i = 0; i + 1 < n; i += 2)
+		sum += be16dec(p + i);
+	while ((sum >> 16) != 0)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return ((uint16_t)~sum);
+}
+
+/*
+ * An ICMP port unreachable about a datagram OV_LOCAL:4789 ->
+ * OV_VTEP:4789, as the VTEP's host would send it, delivered to
+ * OV_LOCAL: UDP hands it to the socket's ICMP callback, which counts
+ * icmp_err once, and nothing else moves.
+ */
+static int
+test_ul_icmp_err(struct vpc_ctx *c)
+{
+	uint8_t m[ICMP_MINLEN + sizeof(struct ip) + 8];
+	struct ng_vpc_stats s0, s1;
+	struct sockaddr_in sin;
+	struct ip *ip;
+	int fd, i;
+
+	ASSERT_OK(ov_net_up());
+	ASSERT_OK(ul_commit_local(c, OV_LOCAL));
+	memset(m, 0, sizeof(m));
+	m[0] = ICMP_UNREACH;
+	m[1] = ICMP_UNREACH_PORT;
+	ip = (struct ip *)(void *)(m + ICMP_MINLEN);
+	ip->ip_v = 4;
+	ip->ip_hl = sizeof(*ip) >> 2;
+	ip->ip_len = htons(sizeof(*ip) + 8 + 16);
+	ip->ip_ttl = 64;
+	ip->ip_p = IPPROTO_UDP;
+	ip->ip_src.s_addr = OV_LOCAL;
+	ip->ip_dst.s_addr = OV_VTEP;
+	be16enc(m + ICMP_MINLEN + sizeof(*ip), OV_PORT);
+	be16enc(m + ICMP_MINLEN + sizeof(*ip) + 2, OV_PORT);
+	be16enc(m + ICMP_MINLEN + sizeof(*ip) + 4, 8 + 16);
+	be16enc(m + 2, ul_cksum(m, sizeof(m)));
+	ASSERT_SYS(fd = ov_fd(socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)));
+	ov_sin(&sin, OV_LOCAL, 0);
+	ASSERT_OK(vpc_get_stats(c, &s0));
+	ASSERT_EQ(sendto(fd, m, sizeof(m), 0, (struct sockaddr *)&sin,
+	    sizeof(sin)), sizeof(m));
+	for (i = 0; i < 40; i++) {
+		ASSERT_OK(vpc_get_stats(c, &s1));
+		if (s1.icmp_err != s0.icmp_err)
+			break;
+		usleep(50000);
+	}
+	usleep(100000);
+	ASSERT_OK(vpc_get_stats(c, &s1));
+	ASSERT_EQ(s1.icmp_err - s0.icmp_err, 1);
+	ASSERT_EQ(s1.underlay_rx_packets - s0.underlay_rx_packets, 0);
 	return (0);
 }
 
@@ -5201,7 +5234,7 @@ static const char *const sv_vc_name[] = {
 };
 
 /* The counters close each stats structure, as uint64_t, in list order. */
-_Static_assert(offsetof(struct ng_vpc_stats, ksock_rx_packets) +
+_Static_assert(offsetof(struct ng_vpc_stats, underlay_rx_packets) +
     8 * NG_VPC_NC_COUNT == sizeof(struct ng_vpc_stats), "node counters");
 _Static_assert(offsetof(struct ng_vpc_port_stats, port_rx_packets) +
     8 * NG_VPC_PC_COUNT == sizeof(struct ng_vpc_port_stats),
@@ -5226,7 +5259,7 @@ sv_node_vec(const struct ng_vpc_stats *s, uint64_t *v)
 {
 
 	memcpy(v, (const char *)s + offsetof(struct ng_vpc_stats,
-	    ksock_rx_packets), 8 * SV_NC);
+	    underlay_rx_packets), 8 * SV_NC);
 }
 
 static void
@@ -5381,8 +5414,6 @@ sv_setup(struct vpc_ctx *c)
 	ASSERT_OK(vpc_hook(c, "o", "ovl-7"));
 	ASSERT_OK(vpc_hook(c, "q", "port-2"));
 	ASSERT_OK(vpc_hook(c, "x", "ovl-9"));
-	ASSERT_OK(ov_ksocket(c, c->path, NG_VPC_HOOK_KSOCK, "inet/dgram/udp",
-	    OV_KS, OV_PORT));
 	return (0);
 }
 
@@ -5390,25 +5421,33 @@ sv_setup(struct vpc_ctx *c)
  * Every counter of spec section 8 and of the appended lists, driven by
  * the frames of the port and overlay tests: each step moves exactly the
  * counters it names and no other counter of the node, the port or the
- * VPC.  At the end every counter has moved in some step, except the two
- * the test VM cannot drive: hook_gone needs a hook to die
- * between Netgraph's check and rcvdata's load, and nomem an allocation
- * failure; both must still read 0.
+ * VPC.  At the end every counter has moved in some step, except those
+ * not driven here: hook_gone needs a hook to die between Netgraph's
+ * check and rcvdata's load and nomem an allocation failure, which the
+ * test VM cannot cause; icmp_err an ICMP error (ul_icmp_err drives it);
+ * and, until the receive and send paths are ported (Tasks 3 and 4),
+ * the counters only they move.  All of those must still read 0.
  */
 static int
 test_stats_every_counter(struct vpc_ctx *c)
 {
-	uint8_t f[VPC_MAXFRAME], in[VPC_MAXFRAME], d[VPC_MAXFRAME], t[64];
+	static const int undriven[] = {
+		SV_S(hook_gone), SV_S(nomem), SV_S(icmp_err),
+		/* Task 3: the receive path's drops and delivery. */
+		SV_S(peer_unknown), SV_S(not_vxlan), SV_S(unknown_vni),
+		SV_S(binding_miss), SV_V(inner_ethertype), SV_V(no_peer),
+		/* Task 4: the send path. */
+		SV_S(underlay_tx_packets), SV_S(underlay_tx_bytes),
+		SV_S(tx_error),
+	};
+	uint8_t f[VPC_MAXFRAME], in[VPC_MAXFRAME], d[VPC_MAXFRAME];
 	const uint32_t rtr = PP_GWIP;
 	struct ng_vpc_tx_begin_resp b, b2;
 	struct ng_vpc_limits lim;
-	struct sockaddr_in sin, from;
 	struct sv sv;
-	char tag[NG_PATHSIZ], ks[NG_PATHSIZ], name[64];
-	size_t len, ilen, dlen;
-	uint32_t id;
-	uint16_t tl;
-	int fd, lfd, afd, i, missing;
+	char name[64];
+	size_t k, len, ilen, dlen;
+	int fd, i, missing;
 
 	if (sv_setup(c) != 0)
 		return (1);
@@ -5509,13 +5548,10 @@ test_stats_every_counter(struct vpc_ctx *c)
 	ASSERT_OK(vpc_send(c, "x", f, len));
 	SV_STEP("no vpc", { SV_S(unknown_vpc), 1 });
 
-	/* The VPC: send and the router's ARP on ovl- (6.3, 6.4). */
-	len = pp_ipv4(f, 100, ov_gw, ov_ovl, OV_HERE, OV_THERE);
-	ASSERT_OK(vpc_send(c, "o", f, len));
-	SV_STEP("encap", { SV_V(ovl_rx_packets), 1 },
-	    { SV_V(ovl_rx_bytes), len }, { SV_S(ksock_tx_packets), 1 },
-	    { SV_S(ksock_tx_bytes), 8 + len });
-	ASSERT_EQ(ov_rx_recv(fd, d, sizeof(d), 1000, &from), 8 + len);
+	/*
+	 * The VPC: the router's ARP and the drops on ovl- (6.3, 6.4).  A
+	 * frame that leaves (underlay_tx_*) comes with Task 4.
+	 */
 #define	SV_OVL_DROP(what, ctr, l) do {					\
 	ASSERT_OK(vpc_send(c, "o", f, (l)));				\
 	SV_STEP((what), { SV_V(ovl_rx_packets), 1 },			\
@@ -5543,33 +5579,15 @@ test_stats_every_counter(struct vpc_ctx *c)
 	    { SV_V(ovl_rx_bytes), len }, { SV_V(vpc_arp_answered), 1 },
 	    { SV_V(ovl_tx_packets), 1 }, { SV_V(ovl_tx_bytes), 60 });
 
-	/* Receive (6.1): what passes, then each drop in step order. */
+	/*
+	 * Receive (6.1): a datagram at the underlay socket counts its UDP
+	 * payload.  What happens to it next comes with Task 3.
+	 */
 	ilen = ov_rx_inner(in, 120, OV_THERE);
 	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ilen);
 	ASSERT_OK(ov_udp_send(OV_PEER, 0, d, dlen));
-	SV_STEP("receive", { SV_S(ksock_rx_packets), 1 },
-	    { SV_S(ksock_rx_bytes), dlen }, { SV_V(ovl_tx_packets), 1 },
-	    { SV_V(ovl_tx_bytes), ilen });
-#define	SV_RX_DROP(what, src, ctr) do {					\
-	ASSERT_OK(ov_udp_send((src), 0, d, dlen));			\
-	SV_STEP((what), { SV_S(ksock_rx_packets), 1 },			\
-	    { SV_S(ksock_rx_bytes), dlen }, { (ctr), 1 });		\
-} while (0)
-	SV_RX_DROP("stranger", OV_STRANGER, SV_S(peer_unknown));
-	SV_RX_DROP("own address", OV_LOCAL, SV_S(peer_unknown));
-	SV_RX_DROP("other peer", OV_PEER2, SV_S(binding_miss));
-	dlen = ov_vxlan(d, 0xf7, OV_VNI, in, ilen);
-	SV_RX_DROP("no I flag", OV_PEER, SV_S(not_vxlan));
-	dlen = ov_vxlan(d, 0x08, 8, in, ilen);
-	SV_RX_DROP("vni 8", OV_PEER, SV_S(unknown_vni));
-	be16enc(in + 12, 0x86dd);
-	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ilen);
-	SV_RX_DROP("inner ipv6", OV_PEER, SV_V(inner_ethertype));
-	ilen = ov_rx_inner(in, 120, OV_THERE);
-	in[14] = 0x44;
-	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ilen);
-	SV_RX_DROP("inner ihl", OV_PEER, SV_V(inner_malformed));
-#undef SV_RX_DROP
+	SV_STEP("receive", { SV_S(underlay_rx_packets), 1 },
+	    { SV_S(underlay_rx_bytes), dlen });
 
 	/* Control: the transaction counters. */
 	ASSERT_OK(tx_begin(c, 0, 0, &b));
@@ -5592,7 +5610,7 @@ test_stats_every_counter(struct vpc_ctx *c)
 	ASSERT_OK(tx_abort(c, b2.tx_id));
 	SV_STEP("abort forced", { SV_S(tx_aborts), 1 });
 
-	/* Missing peers: pol- (5), fab-'s eif- (6.4), ovl- (6.1 step 6). */
+	/* Missing peers: pol- (5), fab-'s eif- (6.4). */
 	ASSERT_OK(vpc_unhook(c, "l"));
 	len = pp_ipv4(f, 100, pp_gw, pp_mac, PP_IP, PP_PEERIP);
 	ASSERT_OK(vpc_send(c, "p", f, len));
@@ -5601,58 +5619,21 @@ test_stats_every_counter(struct vpc_ctx *c)
 	ASSERT_OK(vpc_unhook(c, "e"));
 	ASSERT_OK(vpc_send(c, "f", f, len));
 	SV_STEP("no eif", { SV_P(no_peer), 1 });
-	ASSERT_OK(vpc_unhook(c, "o"));
-	ilen = ov_rx_inner(in, 120, OV_THERE);
-	dlen = ov_vxlan(d, 0x08, OV_VNI, in, ilen);
-	ASSERT_OK(ov_udp_send(OV_PEER, 0, d, dlen));
-	SV_STEP("no ovl", { SV_S(ksock_rx_packets), 1 },
-	    { SV_S(ksock_rx_bytes), dlen }, { SV_V(no_peer), 1 });
-	ASSERT_OK(vpc_hook(c, "o", "ovl-7"));
 
-	/* No ksocket: the send has nowhere to go. */
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, ov_ks_path(c), "shutdown"));
+	/* local 0 closes the underlay socket: a send has nowhere to go. */
+	ASSERT_OK(tx_begin(c, 0, 0, &b));
+	ASSERT_OK(set_local(c, b.tx_id, 0));
+	ASSERT_OK(tx_commit(c, b.tx_id, b.active_generation, 0, NULL));
+	SV_STEP("local 0", { SV_S(commits), 1 });
 	len = pp_ipv4(f, 100, ov_gw, ov_ovl, OV_HERE, OV_THERE);
 	ASSERT_OK(vpc_send(c, "o", f, len));
-	SV_STEP("no ksock", { SV_V(ovl_rx_packets), 1 },
-	    { SV_V(ovl_rx_bytes), len }, { SV_S(no_ksock), 1 });
+	SV_STEP("no underlay", { SV_V(ovl_rx_packets), 1 },
+	    { SV_V(ovl_rx_bytes), len }, { SV_S(no_underlay), 1 });
+	ASSERT_NO_DGRAM(fd, 50);
 
-	/* Tags (6.1 step 2): none, then another node's id. */
-	ASSERT_OK(vpc_hook(c, "k", NG_VPC_HOOK_KSOCK));
-	ASSERT_OK(vpc_send(c, "k", d, dlen));
-	SV_STEP("no tag", { SV_S(ksock_rx_packets), 1 },
-	    { SV_S(ksock_rx_bytes), dlen }, { SV_S(no_tag), 1 });
-	ASSERT_OK(vpc_unhook(c, "k"));
-	if (ov_tag_node(c, "t", tag, sizeof(tag)) != 0)
-		return (1);
-	ASSERT_OK(ov_node_id(c, tag, &id));
-	tl = ov_tagdata(t, id + 1, OV_PEER);
-	ASSERT_OK(ov_tag_set(c, tag, NG_KSOCKET_TAG_SOCKADDR_, t, tl));
-	ASSERT_OK(vpc_send(c, "t", d, dlen));
-	SV_STEP("foreign tag", { SV_S(ksock_rx_packets), 1 },
-	    { SV_S(ksock_rx_bytes), dlen }, { SV_S(bad_tag), 1 });
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, tag, "shutdown"));
-
-	/* The ksocket's EOF marker (6.1 step 1): a TCP ksocket closed. */
-	ASSERT_SYS(lfd = ov_tcp_listen(OV_TCP_EOF));
-	ASSERT_SYS(NgSendAsciiMsg(c->cs, c->path, "mkpeer { type=\"ksocket\" "
-	    "ourhook=\"%s\" peerhook=\"inet/stream/tcp\" }",
-	    NG_VPC_HOOK_KSOCK));
-	snprintf(ks, sizeof(ks), "%s%s", c->path, NG_VPC_HOOK_KSOCK);
-	ov_sin(&sin, OV_KS, OV_TCP_EOF);
-	if (NgSendMsg(c->cs, ks, NGM_KSOCKET_COOKIE, NGM_KSOCKET_CONNECT,
-	    &sin, sizeof(sin)) < 0 && errno != EINPROGRESS) {
-		printf("    FAIL: ksocket connect: errno %d\n", errno);
-		return (1);
-	}
-	ASSERT_SYS(afd = ov_accept(lfd, 2000));
-	usleep(100000);
-	ASSERT_OK(sv_snap(c, sv.v));
-	shutdown(afd, SHUT_RDWR);
-	SV_STEP("eof", { SV_S(ksock_rx_packets), 1 },
-	    { SV_S(zero_len_eof), 1 });
-
-	/* Every counter moved somewhere, but the two the test VM cannot drive. */
-	sv.seen[SV_S(hook_gone)] = sv.seen[SV_S(nomem)] = 2;
+	/* Every counter moved somewhere, but those nothing here drives. */
+	for (k = 0; k < nitems(undriven); k++)
+		sv.seen[undriven[k]] = 2;
 	for (i = 0, missing = 0; i < SV_N; i++) {
 		if (sv.seen[i] != 0)
 			continue;
@@ -5661,10 +5642,15 @@ test_stats_every_counter(struct vpc_ctx *c)
 		missing++;
 	}
 	ASSERT_EQ(missing, 0);
-	ASSERT_EQ(sv.v[SV_S(hook_gone)], 0);
-	ASSERT_EQ(sv.v[SV_S(nomem)], 0);
-	printf("[%d steps, %d counters; not drivable: hook_gone, nomem] ",
-	    sv.steps, SV_N - 2);
+	for (k = 0; k < nitems(undriven); k++) {
+		if (sv.v[undriven[k]] == 0)
+			continue;
+		sv_name(undriven[k], name, sizeof(name));
+		printf("    FAIL: %s moved, nothing drove it\n", name);
+		return (1);
+	}
+	printf("[%d steps, %d counters; %zu not driven here] ", sv.steps,
+	    SV_N - (int)nitems(undriven), nitems(undriven));
 	return (0);
 }
 
@@ -6647,6 +6633,7 @@ test_stats_concurrent_with_traffic(struct vpc_ctx *c)
 	return (0);
 }
 
+#if 0	/* Task 4: the send path through ip_output */
 /*
  * A commit lands while packets flow (spec G3, plan review focus 1):
  * GA_N destinations of VPC 7 are mapped to VTEP A, and each of
@@ -6915,6 +6902,7 @@ test_gen_atomic_under_load(struct vpc_ctx *c)
 	ASSERT_EQ(s.refused, 0);
 	return (0);
 }
+#endif
 
 /* For node_lifecycle: config in every table, and an open transaction. */
 static int
@@ -6987,10 +6975,15 @@ static const struct vpc_case vpc_cases[] = {
 	{ "disconnect_race",		test_disconnect_race },
 	{ "shutdown_peer_midtraffic",	test_shutdown_peer_midtraffic },
 	{ "hook_gone_window",		test_hook_gone_window },
+#if 0	/* Task 4: the send path through ip_output */
 	{ "ovl_send_encap",		test_ovl_send_encap },
+#endif
 	{ "ovl_map_miss",		test_ovl_map_miss },
+#if 0	/* Task 4: the send path through ip_output */
 	{ "ovl_oversize",		test_ovl_oversize },
+#endif
 	{ "ovl_arp_any",		test_ovl_arp_any },
+#if 0	/* Task 3: the receive path through the tunnelling callback */
 	{ "rx_ok",			test_rx_ok },
 	{ "rx_peer_unknown",		test_rx_peer_unknown },
 	{ "rx_unknown_vni",		test_rx_unknown_vni },
@@ -6998,16 +6991,27 @@ static const struct vpc_case vpc_cases[] = {
 	{ "rx_binding_miss_each_field",	test_rx_binding_miss_each_field },
 	{ "rx_inner_checks",		test_rx_inner_checks },
 	{ "rx_no_ovl_hook",		test_rx_no_ovl_hook },
-	{ "ovl_no_ksock",		test_ovl_no_ksock },
+#endif
+	{ "ovl_no_underlay",		test_ovl_no_underlay },
+#if 0	/* Task 3: the receive path through the tunnelling callback */
 	{ "rx_own_addr_and_loopback",	test_rx_own_addr_and_loopback },
-	{ "rx_no_tag",			test_rx_no_tag },
-	{ "rx_foreign_tag_id",		test_rx_foreign_tag_id },
-	{ "rx_bad_tag_shapes",		test_rx_bad_tag_shapes },
-	{ "rx_zero_len_eof",		test_rx_zero_len_eof },
 	{ "rx_no_transit",		test_rx_no_transit },
+#endif
+#if 0	/* Task 4: both paths, the send half needs ip_output */
 	{ "chained_mbufs",		test_chained_mbufs },
+#endif
+#if 0	/* Task 4: both paths between two nodes */
 	{ "ovl_two_nodes",		test_ovl_two_nodes },
+#endif
 	{ "ovl_hooks_no_leak",		test_ovl_hooks_no_leak },
+	{ "ul_open_on_commit",		test_ul_open_on_commit },
+	{ "ul_unchanged_local_noop",	test_ul_unchanged_local_noop },
+	{ "ul_rebind",			test_ul_rebind },
+	{ "ul_rebind_absent_addr",	test_ul_rebind_absent_addr },
+	{ "ul_close_on_zero",		test_ul_close_on_zero },
+	{ "ul_close_on_shutdown",	test_ul_close_on_shutdown },
+	{ "ul_counts_rx",		test_ul_counts_rx },
+	{ "ul_icmp_err",		test_ul_icmp_err },
 	{ "stats_every_counter",	test_stats_every_counter },
 	{ "stats_paged_ceiling",	test_stats_paged_ceiling },
 	{ "reset_stats_scopes",		test_reset_stats_scopes },
@@ -7016,7 +7020,9 @@ static const struct vpc_case vpc_cases[] = {
 	{ "reset_page_hold_flat",	test_reset_page_hold_flat },
 	{ "stats_concurrent_with_traffic",
 	    test_stats_concurrent_with_traffic },
+#if 0	/* Task 4: the send path through ip_output */
 	{ "gen_atomic_under_load",	test_gen_atomic_under_load },
+#endif
 	{ "tx_no_leak",			test_tx_no_leak },
 	{ "node_lifecycle",		test_node_lifecycle },
 };

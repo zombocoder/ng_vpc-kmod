@@ -24,7 +24,12 @@
 
 #include <machine/atomic.h>
 
+#include <sys/socket.h>
+
 #include <net/vnet.h>
+
+#include <netinet/in.h>
+#include <netinet/udp_var.h>
 
 #include <netgraph/ng_message.h>
 #include <netgraph/netgraph.h>
@@ -34,19 +39,18 @@
 
 MALLOC_DECLARE(M_NG_VPC);
 
-/* What a hook name says: its kind and, except for ksock, an id. */
+/* What a hook name says: its kind and an id. */
 enum {
 	NGVPC_HK_PORT = 1,
 	NGVPC_HK_POL,
 	NGVPC_HK_FAB,
 	NGVPC_HK_EIF,
 	NGVPC_HK_OVL,
-	NGVPC_HK_KSOCK,
 };
 
 struct ng_vpc_hookinfo {
 	uint8_t		kind;		/* NGVPC_HK_* */
-	uint32_t	id;		/* ep or vpc id; 0 for ksock */
+	uint32_t	id;		/* ep or vpc id */
 };
 
 int	ng_vpc_parse_hookname(const char *name, struct ng_vpc_hookinfo *out);
@@ -86,17 +90,13 @@ RB_HEAD(ngvpc_eph_tree, ngvpc_ephooks);
 /*
  * A hook's private data: what its name says, fixed at newhook.  held:
  * a set or index below holds a reference on the hook, dropped after
- * the net epoch once the hook is disconnected.  peer_id: on ksock, the
- * node id of its peer, written in connect (release) before Netgraph
- * lets data through and read by packets (acquire); 0 until then, which
- * no received tag carries (spec section 6.1 step 2).
+ * the net epoch once the hook is disconnected.
  */
 struct ng_vpc_hookpriv {
 	struct ng_vpc_hookinfo	info;
 	hook_p			hook;
 	struct ngvpc_ephooks	*eph;		/* port, pol, fab, eif */
 	bool			held;
-	volatile uint32_t	peer_id;	/* ksock */
 	struct epoch_context	ectx;
 };
 
@@ -113,8 +113,7 @@ struct ng_vpc_hookpriv {
  *   disconnect empties the hook's slot if it still holds that hook,
  *   in place: it never allocates, so it cannot fail.
  *
- * Each slot's hook holds a reference, as in the endpoint sets.  ksock is
- * one slot in priv, under the same rules.
+ * Each slot's hook holds a reference, as in the endpoint sets.
  */
 struct ngvpc_ovlent {
 	uint32_t		vpc;
@@ -261,9 +260,20 @@ struct ngvpc_gen {
 	struct epoch_context	ectx;
 };
 
+/*
+ * The underlay socket (ng_vpc_ul.c): one kernel UDP socket per node,
+ * bound to the active generation's local:NG_VPC_VXLAN_PORT, or none
+ * while local is 0.  ul_so is published with a release store and read
+ * by packets with an acquire load inside the net epoch
+ * (ngvpc_ul_get()); a socket it no longer names is closed only after
+ * the net epoch has passed.  ul_addr is the address ul_so is bound to,
+ * written and read under ctl only: it equals the active generation's
+ * local whenever ctl is free.
+ */
 struct ng_vpc_priv {
 	node_p		node;
-	hook_p		ksock;		/* the ksock hook, or NULL; eph_mtx */
+	struct socket	*ul_so;		/* release store / acquire load */
+	uint32_t	ul_addr;	/* ul_so's address, or 0; ctl */
 	struct ngvpc_ovlidx *ovl;	/* ovl- hooks by VPC id; eph_mtx */
 	struct ngvpc_gen *active;	/* release store / acquire load */
 	struct sx	ctl;		/* serialises control messages */
@@ -381,13 +391,10 @@ int	ngvpc_rx_eif(priv_p priv, struct ng_vpc_hookpriv *hp, hook_p hook,
 	    struct mbuf *m);
 
 /*
- * The overlay paths (ng_vpc_ovl.c): ovl- in (send, spec section 6.3,
- * and the router's ARP, 6.4) and ksock in (receive, 6.1).  Called as
- * the port paths are, above.
+ * The overlay path (ng_vpc_ovl.c): ovl- in (send, spec section 6.3, and
+ * the router's ARP, 6.4).  Called as the port paths are, above.
  */
 int	ngvpc_rx_ovl(priv_p priv, struct ng_vpc_hookpriv *hp, hook_p hook,
-	    struct mbuf *m);
-int	ngvpc_rx_ksock(priv_p priv, struct ng_vpc_hookpriv *hp, hook_p hook,
 	    struct mbuf *m);
 
 /* Endpoint hook sets: node life, newhook, disconnect. */
@@ -396,11 +403,38 @@ void	ngvpc_eph_fini(priv_p priv);
 int	ngvpc_eph_attach(priv_p priv, struct ng_vpc_hookpriv *hp);
 void	ngvpc_eph_detach(priv_p priv, struct ng_vpc_hookpriv *hp);
 
-/* The overlay hooks (ovl-, ksock): newhook, connect, disconnect, shutdown. */
+/* The overlay hooks (ovl-): newhook, disconnect, shutdown. */
 int	ngvpc_ovl_attach(priv_p priv, struct ng_vpc_hookpriv *hp);
-void	ngvpc_ovl_connect(struct ng_vpc_hookpriv *hp, ng_ID_t peer);
 void	ngvpc_ovl_detach(priv_p priv, struct ng_vpc_hookpriv *hp);
 void	ngvpc_ovl_fini(priv_p priv);
+
+/*
+ * The underlay socket (ng_vpc_ul.c).  Control side, outside the net
+ * epoch (each may sleep), under priv->ctl or from shutdown (a writer:
+ * no control message runs beside it):
+ *   ngvpc_ul_prepare: a new socket in the node's VNET, its tunnelling
+ *                     callbacks registered, bound to addr:4789; *sop is
+ *                     NULL for addr 0.  Nothing is published.
+ *   ngvpc_ul_publish: make so (bound to addr) the node's socket, then,
+ *                     once the net epoch has passed, unregister and
+ *                     close the one it replaces.
+ *   ngvpc_ul_abort:   close a prepared socket that was never published.
+ *   ngvpc_ul_close:   ngvpc_ul_publish(priv, NULL, 0).
+ * Data side, inside the net epoch:
+ *   ngvpc_ul_get:     the node's socket, or NULL; one load per packet.
+ *   ngvpc_ul_input:   the tunnelling callback (udp_tun_func_t): the
+ *                     mbuf starts at the outer IPv4 header, off is its
+ *                     length; always consumes it.
+ *   ngvpc_ul_icmp:    the ICMP error callback (udp_tun_icmp_t).
+ */
+int	ngvpc_ul_prepare(priv_p priv, uint32_t addr, struct socket **sop);
+void	ngvpc_ul_publish(priv_p priv, struct socket *so, uint32_t addr);
+void	ngvpc_ul_abort(struct socket *so);
+void	ngvpc_ul_close(priv_p priv);
+struct socket *ngvpc_ul_get(priv_p priv);
+bool	ngvpc_ul_input(struct mbuf *m, int off, struct inpcb *inp,
+	    const struct sockaddr *sa, void *ctx);
+void	ngvpc_ul_icmp(udp_tun_icmp_param_t p);
 
 /*
  * Data path helpers (ng_vpc_port.c), shared by both paths.  Each frees

@@ -4,8 +4,7 @@
  * Copyright (c) 2026 zombocoder <zombocoder@gmail.com>
  *
  * ng_vpc - pure frame code: port and VPC-side classifiers, the ARP
- * reply builder, VXLAN parse and build, inner IPv4 check and ng_ksocket
- * sockaddr tag check.
+ * reply builder, VXLAN parse and build and inner IPv4 check.
  *
  * Everything here works on one contiguous buffer and its length, reads
  * nothing it has not bounds-checked, allocates nothing and keeps no
@@ -23,8 +22,6 @@
 #define _NETGRAPH_NG_VPC_FRAME_H_
 
 #include <netgraph/ng_vpc/ng_vpc.h>
-
-struct sockaddr_in;
 
 #define	NGVPC_ETHER_HDR_LEN	14
 #define	NGVPC_ARP_FRAME_LEN	(NGVPC_ETHER_HDR_LEN + 28)	/* 42 */
@@ -124,10 +121,9 @@ _Static_assert(!NGVPC_V_IS_ACTION(NGVPC_V_ACT_END) &&
     !NGVPC_V_IS_ACTION(NGVPC_V_ACT_BASE - 1),
     "NGVPC_V_IS_ACTION holds actions only");
 
-/* Return codes of ngvpc_vxlan_parse() and ngvpc_tag_check(). */
+/* Return codes of ngvpc_vxlan_parse(). */
 #define	NGVPC_E_SHORT		1	/* fewer than 8 bytes */
 #define	NGVPC_E_NOTVXLAN	2	/* I flag clear */
-#define	NGVPC_E_BADTAG		3	/* length, sa_len, family or id */
 
 /* What a port classifier needs: the port's binding and its gateway. */
 struct ngvpc_portcfg {
@@ -222,13 +218,5 @@ enum ngvpc_verdict ngvpc_inner_check(const uint8_t *f, size_t len,
 #define	NGVPC_INNER_HDR_MAX	(NGVPC_ETHER_HDR_LEN + 20)	/* 34 */
 enum ngvpc_verdict ngvpc_inner_check_hdr(const uint8_t *f, size_t caplen,
 	    size_t len, uint32_t *src, uint32_t *dst, uint16_t *totlen);
-
-/*
- * The NG_KSOCKET_TAG_SOCKADDR payload, i.e. what follows the struct
- * m_tag: an ng_ID_t then a struct sockaddr (spec section 6.1 step 2).
- * On 0, *out is the sockaddr_in.
- */
-int	ngvpc_tag_check(const void *tagdata, size_t taglen, ng_ID_t ksock_id,
-	    struct sockaddr_in *out);
 
 #endif /* _NETGRAPH_NG_VPC_FRAME_H_ */

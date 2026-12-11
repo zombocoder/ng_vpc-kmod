@@ -355,25 +355,3 @@ ngvpc_inner_check_hdr(const uint8_t *f, size_t caplen, size_t len,
 	*dst = ip_get(f + IP_DST);
 	return (NGVPC_PASS_IPV4);
 }
-
-int
-ngvpc_tag_check(const void *tagdata, size_t taglen, ng_ID_t ksock_id,
-    struct sockaddr_in *out)
-{
-	const uint8_t *p;
-	struct sockaddr_in sin;
-	ng_ID_t id;
-
-	if (tagdata == NULL || taglen < sizeof(id) + sizeof(sin))
-		return (NGVPC_E_BADTAG);
-	p = tagdata;
-	memcpy(&id, p, sizeof(id));
-	memcpy(&sin, p + sizeof(id), sizeof(sin));
-	/* Id 0 means "any ksocket" on send; a received tag names its node. */
-	if (id == 0 || id != ksock_id)
-		return (NGVPC_E_BADTAG);
-	if (sin.sin_len != sizeof(sin) || sin.sin_family != AF_INET)
-		return (NGVPC_E_BADTAG);
-	memcpy(out, &sin, sizeof(sin));
-	return (0);
-}

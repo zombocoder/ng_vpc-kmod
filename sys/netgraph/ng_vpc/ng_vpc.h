@@ -12,10 +12,11 @@
  * <netgraph/ng_socket.h> for struct sockaddr_ng, which
  * NG_VPC_RESP_BYTE_BUDGET is derived from.
  *
- * ABI rule until v0.1.0: append only.  New messages take the next id,
- * new fields and counters go at the end of a structure or list, and
- * nothing already here is renumbered, reordered or resized.
- * NG_VPC_ABI_VERSION stays 1 until then.
+ * ABI rule: append only.  New messages take the next id, new fields and
+ * counters go at the end of a structure or list, and nothing already
+ * here is renumbered, reordered or resized.  v0.2.0 broke ABI once: ABI
+ * 2 (the ksock hook and the ng_ksocket counters went, the node counter
+ * list was reordered); append only again from here.
  */
 
 #ifndef _NETGRAPH_NG_VPC_H_
@@ -28,23 +29,25 @@
 
 #define	NG_VPC_NODE_TYPE	"vpc"
 #define	NGM_VPC_COOKIE		1796774400
-#define	NG_VPC_ABI_VERSION	1
+#define	NG_VPC_ABI_VERSION	2
 /* Module version; reported in the build id, never an ABI key. */
-#define	NG_VPC_VERSION		"0.1.0"
+#define	NG_VPC_VERSION		"0.2.0"
 
 /*
  * Hook names.  Ids are decimal uint32 with no leading zeros, in
  * [NG_VPC_ID_MIN, NG_VPC_ID_MAX]: "port-17", never "port-017" or
  * "port-0".  port-, pol-, fab- and eif- take an endpoint id, ovl- a VPC
- * id; ksock is singular.  The hook name is the hook's only binding: the
- * object it names is looked up in the active generation per packet.
+ * id.  The hook name is the hook's only binding: the object it names is
+ * looked up in the active generation per packet.  The underlay is no
+ * hook: the node owns a UDP socket bound to local:NG_VPC_VXLAN_PORT
+ * (TX_SETLOCAL), opened, moved and closed by the commits that change
+ * local.
  */
 #define	NG_VPC_HOOK_PORT	"port-"
 #define	NG_VPC_HOOK_POL		"pol-"
 #define	NG_VPC_HOOK_FAB		"fab-"
 #define	NG_VPC_HOOK_EIF		"eif-"
 #define	NG_VPC_HOOK_OVL		"ovl-"
-#define	NG_VPC_HOOK_KSOCK	"ksock"
 #define	NG_VPC_ID_MIN		1U
 #define	NG_VPC_ID_MAX		4294967294U
 
@@ -494,17 +497,22 @@ struct ng_vpc_tx_abort {
  * from the guest handed to the policy peer (pol-), fab_tx_packets/bytes
  * frames from the VPC router handed to it (fab-), so that every frame
  * a port takes in is either counted out or counted as one drop.
+ *
+ * ABI 2: the node's underlay_rx_* and underlay_tx_* count the UDP
+ * payload (VXLAN header and inner frame) received on and sent from the
+ * node's underlay socket; no_underlay counts a frame to send while the
+ * node has no socket (local 0); tx_error a send the underlay refused
+ * for any reason but memory; icmp_err an ICMP error about a datagram
+ * from the socket's address and port.  zero_len_eof, no_tag, bad_tag,
+ * no_ksock and the ksock_* counters went with the ksock hook.
  */
 
-/* Node: the receive path (ksock), shared drop reasons, control. */
+/* Node: the underlay socket, shared drop reasons, control. */
 #define	NG_VPC_NODE_COUNTERS(X)					\
-	X(ksock_rx_packets)					\
-	X(ksock_rx_bytes)					\
-	X(ksock_tx_packets)					\
-	X(ksock_tx_bytes)					\
-	X(zero_len_eof)						\
-	X(no_tag)						\
-	X(bad_tag)						\
+	X(underlay_rx_packets)					\
+	X(underlay_rx_bytes)					\
+	X(underlay_tx_packets)					\
+	X(underlay_tx_bytes)					\
 	X(peer_unknown)						\
 	X(not_vxlan)						\
 	X(unknown_vni)						\
@@ -512,7 +520,9 @@ struct ng_vpc_tx_abort {
 	X(no_port_config)					\
 	X(unknown_vpc)						\
 	X(nomem)						\
-	X(no_ksock)						\
+	X(no_underlay)						\
+	X(tx_error)						\
+	X(icmp_err)						\
 	X(commits)						\
 	X(commits_stale)					\
 	X(commits_failed)					\

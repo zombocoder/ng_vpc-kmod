@@ -960,7 +960,7 @@ poller(void *arg)
 	size_t i, n;
 	int have = 0;
 
-	n = (sizeof(st) - offsetof(struct ng_vpc_stats, ksock_rx_packets)) /
+	n = (sizeof(st) - offsetof(struct ng_vpc_stats, underlay_rx_packets)) /
 	    sizeof(uint64_t);
 	while (!stop) {
 		memset(&pq, 0, sizeof(pq));
@@ -981,10 +981,10 @@ poller(void *arg)
 		if (have) {
 			a = (const uint64_t *)(const void *)((const char *)
 			    &prev + offsetof(struct ng_vpc_stats,
-			    ksock_rx_packets));
+			    underlay_rx_packets));
 			b = (const uint64_t *)(const void *)((const char *)
 			    &st + offsetof(struct ng_vpc_stats,
-			    ksock_rx_packets));
+			    underlay_rx_packets));
 			for (i = 0; i < n; i++)
 				if (b[i] < a[i])
 					atomic_fetch_add(&sx.backwards, 1);
@@ -1238,7 +1238,7 @@ main(int argc, char **argv)
 				printf("  stats: errno %d\n", errno);
 			printf("  +%3jus: commits %lld (err %lld), polls %lld "
 			    "(err %lld, backwards %lld), churn cycles %lld "
-			    "(ops %lld, overtaken %lld, err %d); ksock tx "
+			    "(ops %lld, overtaken %lld, err %d); underlay tx "
 			    "%ju rx %ju, nomem %ju, hook_gone %ju\n",
 			    (uintmax_t)((now_ns() - t0) / 1000000000ULL),
 			    (long long)atomic_load(&sx.commits),
@@ -1247,8 +1247,8 @@ main(int argc, char **argv)
 			    (long long)atomic_load(&sx.poll_err),
 			    (long long)atomic_load(&sx.backwards), ch.cycles,
 			    ch.ops, ch.overtaken, ch.err,
-			    (uintmax_t)b.st.ksock_tx_packets,
-			    (uintmax_t)b.st.ksock_rx_packets,
+			    (uintmax_t)b.st.underlay_tx_packets,
+			    (uintmax_t)b.st.underlay_rx_packets,
 			    (uintmax_t)b.st.nomem, (uintmax_t)b.st.hook_gone);
 			if (ch.err != 0)
 				break;
@@ -1292,7 +1292,7 @@ main(int argc, char **argv)
 		    "%lld, counters backwards %lld); reverse sent %lld got "
 		    "%lld; churn hubs sent %lld got back %lld; overlay sent "
 		    "%lld, VTEPs got %lld; peer sent %lld, decapsulated %lld; "
-		    "ksock tx %ju rx %ju; binding_miss %ju\n",
+		    "underlay tx %ju rx %ju; binding_miss %ju\n",
 		    (long long)atomic_load(&sx.commits),
 		    (long long)atomic_load(&sx.commit_err),
 		    (long long)atomic_load(&sx.polls),
@@ -1306,8 +1306,10 @@ main(int argc, char **argv)
 		    (long long)atomic_load(&sx.udp_got),
 		    (long long)atomic_load(&sx.udp_sent),
 		    (long long)atomic_load(&sx.ovl_got),
-		    (uintmax_t)(b.st.ksock_tx_packets - a.st.ksock_tx_packets),
-		    (uintmax_t)(b.st.ksock_rx_packets - a.st.ksock_rx_packets),
+		    (uintmax_t)(b.st.underlay_tx_packets -
+		    a.st.underlay_tx_packets),
+		    (uintmax_t)(b.st.underlay_rx_packets -
+		    a.st.underlay_rx_packets),
 		    (uintmax_t)(b.st.binding_miss - a.st.binding_miss));
 		CHECK(atomic_load(&sx.commit_err) == 0, "commits failed");
 		CHECK(atomic_load(&sx.commits) >= secs * 5, "too few commits");

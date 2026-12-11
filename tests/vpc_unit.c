@@ -806,113 +806,6 @@ ut_inner_totlen_gt_frame(void)
 	CHECK_V(inner(f, n - 1), NGVPC_DROP_INNER_MALFORMED);
 }
 
-/* ---- spec 6.1 step 2: the ng_ksocket sockaddr tag --------------------- */
-
-#define	KSOCK_ID	0x2a
-
-/* The tag payload as ng_ksocket lays it out: ng_ID_t, then sockaddr. */
-static size_t
-mk_tag(uint8_t *t, ng_ID_t id, uint8_t salen, uint8_t family,
-    uint32_t addr, uint16_t port)
-{
-	struct sockaddr_in sin;
-
-	memset(&sin, 0, sizeof(sin));
-	sin.sin_len = salen;
-	sin.sin_family = family;
-	sin.sin_port = htons(port);
-	sin.sin_addr.s_addr = addr;
-	memcpy(t, &id, sizeof(id));
-	memcpy(t + sizeof(id), &sin, sizeof(sin));
-	return (sizeof(id) + sizeof(sin));
-}
-
-static void
-ut_tag_short(void)
-{
-	struct sockaddr_in out;
-	uint8_t t[64];
-	size_t n, i;
-
-	n = mk_tag(t, KSOCK_ID, sizeof(struct sockaddr_in), AF_INET,
-	    ip("192.0.2.2"), 4789);
-	for (i = 0; i < n; i++)
-		CHECK_V(ngvpc_tag_check(t, i, KSOCK_ID, &out), NGVPC_E_BADTAG);
-	CHECK_V(ngvpc_tag_check(NULL, 0, KSOCK_ID, &out), NGVPC_E_BADTAG);
-}
-
-static void
-ut_tag_family(void)
-{
-	struct sockaddr_in out;
-	uint8_t t[64];
-	size_t n;
-
-	n = mk_tag(t, KSOCK_ID, sizeof(struct sockaddr_in), AF_INET6,
-	    ip("192.0.2.2"), 4789);
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), NGVPC_E_BADTAG);
-	n = mk_tag(t, KSOCK_ID, sizeof(struct sockaddr_in), AF_UNSPEC,
-	    ip("192.0.2.2"), 4789);
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), NGVPC_E_BADTAG);
-}
-
-static void
-ut_tag_salen(void)
-{
-	struct sockaddr_in out;
-	uint8_t t[64];
-	size_t n;
-
-	n = mk_tag(t, KSOCK_ID, 15, AF_INET, ip("192.0.2.2"), 4789);
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), NGVPC_E_BADTAG);
-	n = mk_tag(t, KSOCK_ID, 28, AF_INET, ip("192.0.2.2"), 4789);
-	memset(t + n, 0, 12);
-	CHECK_V(ngvpc_tag_check(t, n + 12, KSOCK_ID, &out), NGVPC_E_BADTAG);
-	n = mk_tag(t, KSOCK_ID, 0, AF_INET, ip("192.0.2.2"), 4789);
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), NGVPC_E_BADTAG);
-}
-
-static void
-ut_tag_foreign_id(void)
-{
-	struct sockaddr_in out;
-	uint8_t t[64];
-	size_t n;
-
-	n = mk_tag(t, KSOCK_ID + 1, sizeof(struct sockaddr_in), AF_INET,
-	    ip("192.0.2.2"), 4789);
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), NGVPC_E_BADTAG);
-	/* Id 0 is a send tag ("any ksocket"), never a received one. */
-	n = mk_tag(t, 0, sizeof(struct sockaddr_in), AF_INET,
-	    ip("192.0.2.2"), 4789);
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), NGVPC_E_BADTAG);
-	/* Not even when the caller has no ksock peer (id 0) either. */
-	CHECK_V(ngvpc_tag_check(t, n, 0, &out), NGVPC_E_BADTAG);
-}
-
-static void
-ut_tag_ok(void)
-{
-	struct sockaddr_in out;
-	uint8_t t[64 + 1];
-	size_t n;
-
-	n = mk_tag(t, KSOCK_ID, sizeof(struct sockaddr_in), AF_INET,
-	    ip("192.0.2.2"), 4789);
-	memset(&out, 0, sizeof(out));
-	CHECK_V(ngvpc_tag_check(t, n, KSOCK_ID, &out), 0);
-	CHECK(out.sin_family == AF_INET);
-	CHECK(out.sin_len == sizeof(struct sockaddr_in));
-	CHECK(out.sin_addr.s_addr == ip("192.0.2.2"));
-	CHECK(ntohs(out.sin_port) == 4789);
-	/* A longer tag is fine (length >= the minimum); so is misalignment. */
-	t[n] = 0;
-	CHECK_V(ngvpc_tag_check(t, n + 1, KSOCK_ID, &out), 0);
-	memmove(t + 1, t, n);
-	CHECK_V(ngvpc_tag_check(t + 1, n, KSOCK_ID, &out), 0);
-	CHECK(out.sin_addr.s_addr == ip("192.0.2.2"));
-}
-
 /* ---- every classifier at every length --------------------------------- */
 
 /*
@@ -926,9 +819,8 @@ ut_truncations(void)
 {
 	struct ngvpc_portcfg pc = portcfg();
 	struct ngvpc_portinfo pi;
-	struct sockaddr_in sin;
-	uint8_t samples[8][80], *b;
-	size_t lens[8], s, len;
+	uint8_t samples[7][80], *b;
+	size_t lens[7], s, len;
 	uint32_t vni, src, dst;
 	uint16_t tl;
 	size_t off;
@@ -946,10 +838,8 @@ ut_truncations(void)
 	samples[5][6] = 7;
 	lens[5] = 8 + mk_udp(samples[5] + 8, GW_MAC, OTHER_MAC,
 	    ip("10.20.2.5"), ip("10.20.1.11"), 1, 2);
-	lens[6] = mk_tag(samples[6], KSOCK_ID, sizeof(struct sockaddr_in),
-	    AF_INET, ip("192.0.2.2"), 4789);
-	lens[7] = mk_eth(samples[7], GW_MAC, BOUND_MAC, ETHERTYPE_IPV6_) + 40;
-	memset(samples[7] + 14, 0, 40);
+	lens[6] = mk_eth(samples[6], GW_MAC, BOUND_MAC, ETHERTYPE_IPV6_) + 40;
+	memset(samples[6] + 14, 0, 40);
 
 	for (s = 0; s < nitems(lens); s++) {
 		for (len = 0; len <= lens[s]; len++) {
@@ -978,9 +868,6 @@ ut_truncations(void)
 			v = ngvpc_inner_check(b, len, &src, &dst, &tl);
 			if (len < 34)
 				CHECK(v != NGVPC_PASS_IPV4);
-			v = ngvpc_tag_check(b, len, KSOCK_ID, &sin);
-			if (len < sizeof(ng_ID_t) + sizeof(sin))
-				CHECK_V(v, NGVPC_E_BADTAG);
 			free(b);
 		}
 	}
@@ -998,7 +885,6 @@ ut_truncations(void)
 	CHECK_V(ngvpc_vxlan_parse(samples[5], lens[5], &vni, &off), 0);
 	CHECK_V(ngvpc_inner_check(samples[5] + off, lens[5] - off, &src,
 	    &dst, &tl), NGVPC_PASS_IPV4);
-	CHECK_V(ngvpc_tag_check(samples[6], lens[6], KSOCK_ID, &sin), 0);
 }
 
 /*
@@ -1261,11 +1147,6 @@ static const struct {
 	T(ut_inner_bad_version),
 	T(ut_inner_bad_ihl),
 	T(ut_inner_totlen_gt_frame),
-	T(ut_tag_short),
-	T(ut_tag_family),
-	T(ut_tag_salen),
-	T(ut_tag_foreign_id),
-	T(ut_tag_ok),
 	T(ut_truncations),
 	T(ut_port_hdr_split),
 	T(ut_inner_hdr_split),

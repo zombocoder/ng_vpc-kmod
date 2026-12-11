@@ -43,18 +43,18 @@ vpc_setup(struct vpc_ctx *c)
 		return (-1);
 	/*
 	 * mkpeer needs a hook on the new node, and the node accepts only
-	 * its own hook names, so it is made on "ksock".  The generic
+	 * its own hook names, so it is made on "port-1".  The generic
 	 * messages take brace/field="value" syntax on this kernel; bare
 	 * positional words are rejected with EINVAL.
 	 */
 	if (NgSendAsciiMsg(c->cs, ".:",
-	    "mkpeer { type=\"%s\" ourhook=\"ctl\" peerhook=\"%s\" }",
-	    NG_VPC_NODE_TYPE, NG_VPC_HOOK_KSOCK) < 0)
+	    "mkpeer { type=\"%s\" ourhook=\"ctl\" peerhook=\"%s1\" }",
+	    NG_VPC_NODE_TYPE, NG_VPC_HOOK_PORT) < 0)
 		return (-1);
 	if (NgSendAsciiMsg(c->cs, ".:ctl", "name { name=\"%s\" }",
 	    c->node) < 0)
 		return (-1);
-	/* The node outlives its last hook: free "ksock" for the test. */
+	/* The node outlives its last hook: free "port-1" for the test. */
 	if (vpc_unhook(c, "ctl") < 0)
 		return (-1);
 	return (0);

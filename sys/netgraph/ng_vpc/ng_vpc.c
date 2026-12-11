@@ -9,8 +9,10 @@
  * GET_STATS goes to ng_vpc_stats.c, lock-free; every other control
  * message but GETVERSION to ng_vpc_gen.c, under the control lock
  * (the other statistics messages from there to ng_vpc_stats.c).
- * Frames on port-, pol-, fab- and eif- go to ng_vpc_port.c, on ovl-
- * and ksock to ng_vpc_ovl.c.
+ * Frames on port-, pol-, fab- and eif- go to ng_vpc_port.c, on ovl- to
+ * ng_vpc_ovl.c.  The underlay is the node's own UDP socket
+ * (ng_vpc_ul.c), no hook: since ABI 2 a hook named "ksock" is refused
+ * like any other unknown name, and the node needs no ng_ksocket.
  */
 
 #include <netgraph/ng_vpc/ng_vpc_var.h>
@@ -30,7 +32,6 @@ static ng_rcvmsg_t	ng_vpc_rcvmsg;
 static ng_shutdown_t	ng_vpc_shutdown;
 static ng_newhook_t	ng_vpc_newhook;
 static ng_rcvdata_t	ng_vpc_rcvdata;
-static ng_connect_t	ng_vpc_connect;
 static ng_disconnect_t	ng_vpc_disconnect;
 
 /*
@@ -431,16 +432,15 @@ static struct ng_type ng_vpc_typestruct = {
 	.shutdown =	ng_vpc_shutdown,
 	.newhook =	ng_vpc_newhook,
 	.rcvdata =	ng_vpc_rcvdata,
-	.connect =	ng_vpc_connect,
 	.disconnect =	ng_vpc_disconnect,
 	.cmdlist =	ng_vpc_cmdlist,
 };
 NETGRAPH_INIT(vpc, &ng_vpc_typestruct);
 
 /*
- * Hook names: "ksock", or a prefix and a decimal id in
- * [NG_VPC_ID_MIN, NG_VPC_ID_MAX] with no sign, space or leading zero.
- * Returns 0 and fills *out, or EINVAL.
+ * Hook names: a prefix and a decimal id in [NG_VPC_ID_MIN,
+ * NG_VPC_ID_MAX] with no sign, space or leading zero.  Returns 0 and
+ * fills *out, or EINVAL.
  */
 int
 ng_vpc_parse_hookname(const char *name, struct ng_vpc_hookinfo *out)
@@ -459,11 +459,6 @@ ng_vpc_parse_hookname(const char *name, struct ng_vpc_hookinfo *out)
 	uint64_t id;
 	size_t i, n;
 
-	if (strcmp(name, NG_VPC_HOOK_KSOCK) == 0) {
-		out->kind = NGVPC_HK_KSOCK;
-		out->id = 0;
-		return (0);
-	}
 	for (i = 0; i < nitems(pfx); i++) {
 		n = strlen(pfx[i].prefix);
 		if (strncmp(name, pfx[i].prefix, n) == 0)
@@ -518,10 +513,6 @@ ng_vpc_newhook(node_p node, hook_p hook, const char *name)
 	error = ng_vpc_parse_hookname(name, &hi);
 	if (error != 0)
 		return (error);
-	/*
-	 * Only one hook can be named ksock: Netgraph refuses a duplicate
-	 * name (EEXIST) before newhook runs.
-	 */
 	hp = malloc(sizeof(*hp), M_NG_VPC, M_NOWAIT | M_ZERO);
 	if (hp == NULL)
 		return (ENOMEM);
@@ -536,20 +527,6 @@ ng_vpc_newhook(node_p node, hook_p hook, const char *name)
 		return (error);
 	}
 	NG_HOOK_SET_PRIVATE(hook, hp);
-	return (0);
-}
-
-/*
- * Both ends exist now; data cannot pass until this returns.  ksock
- * records its peer's node id, which received tags must carry.
- */
-static int
-ng_vpc_connect(hook_p hook)
-{
-	struct ng_vpc_hookpriv *hp = NG_HOOK_PRIVATE(hook);
-
-	if (hp != NULL)
-		ngvpc_ovl_connect(hp, NG_NODE_ID(NG_PEER_NODE(hook)));
 	return (0);
 }
 
@@ -622,9 +599,8 @@ SYSCTL_UINT(_debug_ng_vpc, OID_AUTO, rcvdata_delay_us, CTLFLAG_RW,
  * The one data entry point.  It enters the net epoch and sets curvnet
  * to the node's VNET for the whole handler (spec section 7): Netgraph
  * runs queued NGQF_FN and NGQF_FN2 items, and control messages, outside
- * the epoch (ngthread(), ng_base.c:3443-3453 on 15.1), and everything
- * from ng_ksocket on ksock comes from such a queued upcall.  The port paths are in
- * ng_vpc_port.c, the overlay paths in ng_vpc_ovl.c.
+ * the epoch (ngthread(), ng_base.c:3443-3453 on 15.1).  The port paths
+ * are in ng_vpc_port.c, the overlay path in ng_vpc_ovl.c.
  */
 static int
 ng_vpc_rcvdata(hook_p hook, item_p item)
@@ -678,10 +654,6 @@ ng_vpc_rcvdata(hook_p hook, item_p item)
 		break;
 	case NGVPC_HK_OVL:
 		(void)ngvpc_rx_ovl(priv, hp, hook, m);
-		m = NULL;
-		break;
-	case NGVPC_HK_KSOCK:
-		(void)ngvpc_rx_ksock(priv, hp, hook, m);
 		m = NULL;
 		break;
 	}
@@ -741,6 +713,11 @@ ng_vpc_shutdown(node_p node)
 	 */
 	KASSERT(!in_epoch(net_epoch_preempt),
 	    ("%s: node shutdown inside the net epoch", __func__));
+	/*
+	 * The underlay socket first: its callbacks take priv, so it is
+	 * unregistered and closed, after the net epoch, before priv goes.
+	 */
+	ngvpc_ul_close(priv);
 	NG_NODE_SET_PRIVATE(node, NULL);
 	NG_NODE_UNREF(node);
 	ngvpc_gen_fini(priv);

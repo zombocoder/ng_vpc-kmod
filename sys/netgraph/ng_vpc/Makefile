@@ -1,6 +1,6 @@
 KMOD=	ng_vpc
 SRCS=	ng_vpc.c ng_vpc_frame.c ng_vpc_gen.c ng_vpc_ovl.c ng_vpc_port.c \
-	ng_vpc_stats.c
+	ng_vpc_stats.c ng_vpc_ul.c
 
 # The sources say <netgraph/ng_vpc/ng_vpc.h>, as an in-tree build under
 # sys/ would; this directory is sys/netgraph/ng_vpc, so sys/ is two up.
